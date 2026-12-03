@@ -323,6 +323,11 @@ impl ObjPortApp {
 
     /// Open the manual bucket dialog for the connection that owns the active
     /// bucket (or the first saved connection).
+    ///
+    /// This toolbar fallback is only for the global toolbar button. A
+    /// connection row's own Add Bucket action calls
+    /// [`Self::open_manual_bucket_dialog_for`] with that exact connection so a
+    /// second profile never inherits the active bucket or first saved profile.
     pub(crate) fn open_manual_bucket_dialog(
         &mut self,
         window: &mut Window,
@@ -348,6 +353,17 @@ impl ObjPortApp {
             cx.notify();
             return;
         };
+        self.open_manual_bucket_dialog_for(connection, window, cx);
+    }
+
+    /// Open the manual bucket dialog for one explicit connection. This adds a
+    /// local list entry only; it never creates or changes a remote bucket.
+    pub(crate) fn open_manual_bucket_dialog_for(
+        &mut self,
+        connection: crate::browser_state::ConnectionId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let label = self
             .browser
             .connection_label(&connection)

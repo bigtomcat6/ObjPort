@@ -89,7 +89,12 @@ pub enum DemoScenario {
     EnLight,
     ZhLight,
     Dark,
+    /// Connected fixtures with an empty bucket selected. This is an empty
+    /// folder inside a workspace, not a first launch.
     Empty,
+    /// No saved connection at all: the shell's production zero-connection
+    /// state, with no synthetic account or bucket pretending to exist.
+    FirstRun,
 }
 
 impl DemoScenario {
@@ -99,25 +104,30 @@ impl DemoScenario {
             Self::ZhLight => "zh-light",
             Self::Dark => "dark",
             Self::Empty => "empty",
+            Self::FirstRun => "first-run",
         }
     }
 
     pub const fn locale(self) -> DemoLocale {
         match self {
             Self::ZhLight => DemoLocale::Zh,
-            Self::EnLight | Self::Dark | Self::Empty => DemoLocale::En,
+            Self::EnLight | Self::Dark | Self::Empty | Self::FirstRun => DemoLocale::En,
         }
     }
 
     pub const fn theme(self) -> DemoTheme {
         match self {
             Self::Dark => DemoTheme::Dark,
-            Self::EnLight | Self::ZhLight | Self::Empty => DemoTheme::Light,
+            Self::EnLight | Self::ZhLight | Self::Empty | Self::FirstRun => DemoTheme::Light,
         }
     }
 
     pub const fn is_empty(self) -> bool {
         matches!(self, Self::Empty)
+    }
+
+    pub const fn is_first_run(self) -> bool {
+        matches!(self, Self::FirstRun)
     }
 }
 
@@ -541,8 +551,13 @@ impl DemoInitialState {
 
 /// Build the settings handed to the legacy `launch_with` seam. The new
 /// multi-connection profile is built separately so the shell can use either
-/// while the migration is in progress.
-pub(crate) fn fixture_settings(_locale: DemoLocale, prefix: &str, bucket: &str) -> AppSettings {
+/// while the migration is in progress. The first-run scenario returns the
+/// production defaults so no legacy target or credential hint leaks into the
+/// zero-connection state.
+pub(crate) fn fixture_settings(request: &DemoRequest, prefix: &str, bucket: &str) -> AppSettings {
+    if request.scenario.is_first_run() {
+        return AppSettings::default();
+    }
     let exclusive_prefix = if prefix.is_empty() {
         String::new()
     } else {
@@ -567,7 +582,11 @@ pub(crate) fn fixture_settings(_locale: DemoLocale, prefix: &str, bucket: &str) 
     }
 }
 
-pub(crate) fn fixture_connections(locale: DemoLocale) -> ConnectionsProfile {
+pub(crate) fn fixture_connections(request: &DemoRequest) -> ConnectionsProfile {
+    if request.scenario.is_first_run() {
+        return ConnectionsProfile::default();
+    }
+    let locale = request.locale;
     let personal = DemoLabel::new("Personal account", "个人账号").to_string_for(locale);
     let studio = DemoLabel::new("Studio account", "工作室账号").to_string_for(locale);
     let restricted = DemoLabel::new("Restricted account", "受限账号").to_string_for(locale);
@@ -636,6 +655,10 @@ pub(crate) fn build_catalog(request: &DemoRequest) -> DemoCatalog {
     let locale = request.locale;
     let name = |en: &str, zh: &str| DemoLabel::new(en, zh);
     let t = |label: &DemoLabel| label.to_string_for(locale);
+
+    if request.scenario.is_first_run() {
+        return first_run_catalog(request, &name);
+    }
 
     let raw = "RAW".to_owned();
     let y2023 = "2023".to_owned();
@@ -1061,7 +1084,7 @@ pub(crate) fn build_catalog(request: &DemoRequest) -> DemoCatalog {
                     bytes_per_second: 12_400_000,
                 }),
                 attempts: 1,
-                message: name("12.4 MB/s · synthetic", "12.4 MB/s · 合成"),
+                message: name("synthetic", "合成"),
             },
             DemoTransfer {
                 name: "DSC01102.ARW".to_owned(),
@@ -1180,6 +1203,49 @@ pub(crate) fn build_catalog(request: &DemoRequest) -> DemoCatalog {
         browse,
         initial,
         many_objects,
+    }
+}
+
+/// A genuinely empty profile: no account, bucket, transfer, log, fragment or
+/// secret is fabricated. The shell's own zero-connection state supplies the
+/// onboarding copy and the Connect action.
+fn first_run_catalog(request: &DemoRequest, name: &dyn Fn(&str, &str) -> DemoLabel) -> DemoCatalog {
+    let browse = DemoBrowseSelection {
+        account_id: String::new(),
+        bucket: String::new(),
+        prefix: String::new(),
+        selected_key: None,
+        crumb_menu: None,
+    };
+    // The connection dialog is the production first-run action. Breadcrumb and
+    // upload views need a workspace target, so they fall back to the same empty
+    // main screen instead of inventing a folder or upload destination.
+    let initial = match request.view {
+        DemoView::Connection => DemoInitialState::Connection(DemoConnectionSelection {
+            provider: DemoProvider::AliyunOss,
+        }),
+        DemoView::Main | DemoView::Breadcrumb | DemoView::Upload => {
+            DemoInitialState::browse(browse.clone())
+        }
+    };
+    DemoCatalog {
+        accounts: Vec::new(),
+        transfers: Vec::new(),
+        fragments: Vec::new(),
+        logs: Vec::new(),
+        footer: DemoFooter {
+            account: name("", ""),
+            bucket: name("", ""),
+            active_uploads: 0,
+            throughput: None,
+            default_policy: name("", ""),
+            locale: name("English", "简体中文"),
+        },
+        upload: upload_dialog(name, true),
+        connection: connection_dialog(name),
+        browse,
+        initial,
+        many_objects: None,
     }
 }
 

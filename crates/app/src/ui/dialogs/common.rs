@@ -290,6 +290,32 @@ pub(crate) fn choice_card(
     colors: DialogColors,
     on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    choice_card_with_value(
+        id,
+        title,
+        description,
+        None,
+        checked,
+        disabled,
+        colors,
+        on_click,
+    )
+}
+
+/// [`choice_card`] with a right-aligned trailing value, used by the upload
+/// storage-class rows so the design's per-class unit price sits beside the
+/// description instead of being folded into it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choice_card_with_value(
+    id: impl Into<gpui::ElementId>,
+    title: SharedString,
+    description: Option<SharedString>,
+    value: Option<SharedString>,
+    checked: bool,
+    disabled: bool,
+    colors: DialogColors,
+    on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     let mut radio = Radio::new(id).checked(checked).disabled(disabled);
     if !disabled {
         radio = radio.on_click(on_click);
@@ -323,6 +349,15 @@ pub(crate) fn choice_card(
         .when(disabled, |this| this.opacity(0.55))
         .child(radio)
         .child(body)
+        .when_some(value, |this, value| {
+            this.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.0))
+                    .text_color(colors.foreground)
+                    .child(value),
+            )
+        })
         .into_any_element()
 }
 
@@ -342,6 +377,17 @@ pub(crate) fn checkbox_line(
         .into_any_element()
 }
 
+/// A dialog button label at the dialog body text size.
+///
+/// `gpui_component::Button::label` renders its own label container at
+/// `text_base` (the 16 px root rem), which is visibly larger than the 13 px
+/// dialog body. Passing the label through this helper instead keeps every
+/// dialog button the same size as the surrounding text while preserving the
+/// button's own layout and states.
+pub(crate) fn button_text(label: impl Into<SharedString>) -> Div {
+    div().text_size(px(13.0)).child(label.into())
+}
+
 /// A footer action button. The primary variant is used for the confirming
 /// action; destructive dialogs pass `danger = true`.
 pub(crate) fn action_button(
@@ -351,7 +397,7 @@ pub(crate) fn action_button(
     danger: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let button = Button::new(id).label(label).disabled(!enabled);
+    let button = Button::new(id).child(button_text(label)).disabled(!enabled);
     let button = if danger {
         button.danger()
     } else {
@@ -368,7 +414,7 @@ pub(crate) fn secondary_button(
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     Button::new(id)
-        .label(label)
+        .child(button_text(label))
         .disabled(!enabled)
         .on_click(on_click)
         .into_any_element()

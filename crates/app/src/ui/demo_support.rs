@@ -103,13 +103,18 @@ pub fn launch(bootstrap: DemoBootstrap) {
     };
     let _ = DemoConnectionStatus::Connected;
     let _ = _DemoProvider::AliyunOss;
+    // A zero-connection scenario has no account or bucket, so let the shell's
+    // own production "Not connected" / "No bucket selected" copy show instead
+    // of a synthetic footer value.
+    let has_accounts = !catalog.accounts.is_empty();
     let seed = ShellSeed {
         transfers,
         logs,
         fragments,
-        footer_account: Some(catalog.footer.account.text(demo_locale).to_owned()),
-        footer_bucket: Some(catalog.footer.bucket.text(demo_locale).to_owned()),
-        footer_policy: Some(catalog.footer.default_policy.text(demo_locale).to_owned()),
+        footer_account: has_accounts.then(|| catalog.footer.account.text(demo_locale).to_owned()),
+        footer_bucket: has_accounts.then(|| catalog.footer.bucket.text(demo_locale).to_owned()),
+        footer_policy: has_accounts
+            .then(|| catalog.footer.default_policy.text(demo_locale).to_owned()),
         demo_notice: Some(crate::tr(locale, "status.demo").to_owned()),
         initial_crumb_menu,
         initial_connection_dialog,

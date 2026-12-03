@@ -51,6 +51,37 @@ pub(crate) fn map_head_error(key: &ObjectKey, error: SdkError) -> StorageError {
     map_error(Some(key), None, error)
 }
 
+/// Map a GetObjectAcl failure to a definitive pre-copy refusal.
+///
+/// A manual same-key copy must never fall back to the bucket-default ACL when
+/// the current ACL cannot be read or is not one of the documented values. The
+/// reason is safe to show: it never contains a credential, URL or raw response
+/// text. A malformed 200 response is also a refusal, not a default.
+pub(crate) fn map_manual_acl_error(error: SdkError) -> StorageError {
+    let reason = match &error {
+        SdkError::InvalidInput(_) => {
+            "the object ACL request was rejected locally; no copy was sent".to_owned()
+        }
+        SdkError::OutcomeUnknown(detail) => format!(
+            "the object ACL response could not be read exactly ({}); refusing to assume the bucket default",
+            outcome_detail(detail)
+        ),
+        SdkError::Service(service) => {
+            if service.is_access_denied() {
+                "the object ACL could not be read (permission denied); refusing to assume the bucket default and no copy was sent".to_owned()
+            } else if service.http_status == 404 {
+                "the object ACL was not returned for the current object; refusing to assume the bucket default".to_owned()
+            } else {
+                format!(
+                    "the object ACL read failed ({}); refusing to assume the bucket default and no copy was sent",
+                    service_detail(service)
+                )
+            }
+        }
+    };
+    StorageError::Unsupported { message: reason }
+}
+
 /// InitiateMultipartUpload is special: a lost upload id cannot be reconciled by
 /// the adapter, so an ambiguous initiate is a terminal failure instead of a
 /// resumable transient error.

@@ -8,6 +8,7 @@
 //! skip, what a delete plan's early-storage exposure is, and how a local
 //! selection translates into a paper upload estimate.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use objport_core::{early_storage_days, RestorePolicy, StorageCapabilities, StorageClass};
@@ -159,6 +160,35 @@ pub fn connection_save_allowed(
     }
 }
 
+/// Which connection-field validation messages the dialog may show.
+///
+/// A newly opened form starts with no messages, even when every field is
+/// still empty. A field becomes visible after it has actually been blurred;
+/// the explicit Test and Save actions reveal every field at once so a failed
+/// submit explains itself without waiting for a second blur.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FieldValidation {
+    touched: BTreeSet<&'static str>,
+    revealed: bool,
+}
+
+impl FieldValidation {
+    /// Reveal one field after its input emitted `InputEvent::Blur`.
+    pub fn blur(&mut self, field: &'static str) {
+        self.touched.insert(field);
+    }
+
+    /// Reveal every field after an explicit Test or Save.
+    pub fn reveal_all(&mut self) {
+        self.revealed = true;
+    }
+
+    /// Whether an issue for `field` may be rendered.
+    pub fn visible(&self, field: &str) -> bool {
+        self.revealed || self.touched.contains(field)
+    }
+}
+
 /// Key suffix for a connection validation issue, so the rendered error comes
 /// from the locale table rather than this module's English diagnostics.
 pub fn connection_issue_key(field: &str) -> &'static str {
@@ -279,6 +309,61 @@ pub struct UploadClassCapability {
     pub direct: bool,
     pub convert_after_verify: bool,
     pub lifecycle: bool,
+}
+
+/// Localized, user-facing copy for one storage-class card.
+///
+/// `description_key` is a flat locale key; `price_cny_per_gb_month` is the
+/// example capacity unit price used by the Scheme C design. The values are
+/// indicative examples for the China site / East China 1 (Hangzhou), not live
+/// quotes: the rendered dialog always follows them with
+/// `upload.classPriceCaveat`, and the provider bill remains authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadClassCard {
+    pub description_key: &'static str,
+    pub price_cny_per_gb_month: Option<&'static str>,
+}
+
+/// Plain-language description and indicative Hangzhou unit price for every
+/// class the upload dialog can offer. No adapter/implementation wording is
+/// exposed here; the copy explains minimum duration and restore cost/time.
+pub fn upload_class_card(class: StorageClass) -> UploadClassCard {
+    match class {
+        StorageClass::Standard => UploadClassCard {
+            description_key: "upload.classStandardDesc",
+            price_cny_per_gb_month: Some("0.12"),
+        },
+        StorageClass::Ia => UploadClassCard {
+            description_key: "upload.classIaDesc",
+            price_cny_per_gb_month: Some("0.08"),
+        },
+        StorageClass::Archive => UploadClassCard {
+            description_key: "upload.classArchiveDesc",
+            price_cny_per_gb_month: Some("0.033"),
+        },
+        StorageClass::ColdArchive => UploadClassCard {
+            description_key: "upload.classColdDesc",
+            price_cny_per_gb_month: Some("0.015"),
+        },
+        StorageClass::DeepColdArchive => UploadClassCard {
+            description_key: "upload.classDeepColdDesc",
+            price_cny_per_gb_month: Some("0.0075"),
+        },
+    }
+}
+
+/// Map the stable class-card ids used by the compatibility renderer back to a
+/// storage class. Unknown ids are caller-specific and keep their supplied
+/// copy and price.
+pub fn upload_class_for_row_id(id: &str) -> Option<StorageClass> {
+    match id {
+        "standard" => Some(StorageClass::Standard),
+        "ia" => Some(StorageClass::Ia),
+        "archive" => Some(StorageClass::Archive),
+        "cold" => Some(StorageClass::ColdArchive),
+        "deep" => Some(StorageClass::DeepColdArchive),
+        _ => None,
+    }
 }
 
 impl UploadClassCapability {
@@ -1444,6 +1529,88 @@ mod tests {
             "connection.error.accessKeyId"
         );
         assert_eq!(connection_issue_key("nope"), "connection.error.generic");
+    }
+
+    #[test]
+    fn connection_validation_starts_hidden_and_follows_blur_or_reveal() {
+        let mut validation = FieldValidation::default();
+        for field in ["label", "access_key_id", "default_region", "endpoint"] {
+            assert!(
+                !validation.visible(field),
+                "a freshly opened form must not show {field}"
+            );
+        }
+
+        validation.blur("label");
+        assert!(validation.visible("label"));
+        assert!(!validation.visible("access_key_id"));
+
+        validation.blur("endpoint");
+        assert!(validation.visible("endpoint"));
+
+        validation.reveal_all();
+        for field in ["label", "access_key_id", "default_region", "endpoint"] {
+            assert!(
+                validation.visible(field),
+                "{field} must be revealed on Save"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_class_cards_are_user_facing_and_carry_a_reference_price() {
+        let standard = upload_class_card(StorageClass::Standard);
+        assert_eq!(standard.description_key, "upload.classStandardDesc");
+        assert_eq!(standard.price_cny_per_gb_month, Some("0.12"));
+
+        let deep = upload_class_card(StorageClass::DeepColdArchive);
+        assert_eq!(deep.description_key, "upload.classDeepColdDesc");
+        assert_eq!(deep.price_cny_per_gb_month, Some("0.0075"));
+
+        for class in [
+            StorageClass::Standard,
+            StorageClass::Ia,
+            StorageClass::Archive,
+            StorageClass::ColdArchive,
+            StorageClass::DeepColdArchive,
+        ] {
+            let card = upload_class_card(class);
+            assert!(
+                card.description_key.starts_with("upload.class"),
+                "{class:?} must not reuse developer wording"
+            );
+            assert!(
+                card.price_cny_per_gb_month.is_some(),
+                "{class:?} must show the reference price"
+            );
+            assert_eq!(
+                upload_class_for_row_id(card.description_key),
+                None,
+                "description keys are not row ids"
+            );
+        }
+    }
+
+    #[test]
+    fn compatibility_class_ids_map_to_the_five_supported_classes() {
+        assert_eq!(
+            upload_class_for_row_id("standard"),
+            Some(StorageClass::Standard)
+        );
+        assert_eq!(upload_class_for_row_id("ia"), Some(StorageClass::Ia));
+        assert_eq!(
+            upload_class_for_row_id("archive"),
+            Some(StorageClass::Archive)
+        );
+        assert_eq!(
+            upload_class_for_row_id("cold"),
+            Some(StorageClass::ColdArchive)
+        );
+        assert_eq!(
+            upload_class_for_row_id("deep"),
+            Some(StorageClass::DeepColdArchive)
+        );
+        assert_eq!(upload_class_for_row_id("custom"), None);
     }
 
     #[test]

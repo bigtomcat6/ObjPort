@@ -8,9 +8,10 @@
 use std::sync::{Arc, Mutex};
 
 use objport_core::{
-    AbortRequest, CompleteRequest, HeadRequest, InitiateRequest, ListPartsRequest, ObjectIdentity,
-    ObjectKey, PartInfo, PortableMetadata, PrepareRequest, Storage as _, StorageClass,
-    StorageError, TransitionRequest, UploadPartRequest,
+    AbortRequest, CompleteRequest, HeadRequest, InitiateRequest, ListPartsRequest, ManualCopyCheck,
+    ManualCopyCheckRequest, ManualCopyRequest, ObjectIdentity, ObjectKey, PartInfo,
+    PortableMetadata, PrepareRequest, Storage as _, StorageClass, StorageError, TransitionRequest,
+    UploadPartRequest,
 };
 use objport_oss::{Credentials, OssConfig, OssStorage};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,6 +49,10 @@ impl Recorded {
 struct Mock {
     endpoint: String,
     requests: Arc<Mutex<Vec<Recorded>>>,
+}
+
+fn recorded(mock: &Mock) -> Vec<Recorded> {
+    mock.requests.lock().unwrap().clone()
 }
 
 async fn mock(responses: Vec<String>) -> Mock {
@@ -1134,6 +1139,935 @@ async fn copy_transition_refuses_oversize_before_copy() {
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].method(), "HEAD");
+}
+
+fn acl_response(grant: &str) -> String {
+    ok(
+        &[],
+        &format!(
+            "<AccessControlPolicy><Owner><ID>owner-id</ID><DisplayName>owner</DisplayName></Owner><AccessControlList><Grant>{grant}</Grant></AccessControlList></AccessControlPolicy>"
+        ),
+    )
+}
+
+fn versioning_enabled() -> String {
+    ok(
+        &[],
+        "<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>",
+    )
+}
+
+fn manual_source_head(extra: &[(&str, &str)]) -> String {
+    let mut headers = vec![
+        ("content-length", "42"),
+        ("etag", "\"SRCETAG\""),
+        ("last-modified", "Fri, 24 Feb 2012 06:07:48 GMT"),
+        ("x-oss-storage-class", "Standard"),
+        ("x-oss-object-type", "Normal"),
+        ("x-oss-hash-crc64ecma", "123456789"),
+        ("content-type", "image/x-nikon-nef"),
+        ("cache-control", "max-age=60"),
+        ("content-disposition", "attachment; filename=\"a.NEF\""),
+        ("content-encoding", "identity"),
+        ("content-language", "en-US"),
+        ("expires", "Wed, 21 Oct 2026 07:28:00 GMT"),
+        ("x-oss-meta-sha256", SHA256),
+        ("x-oss-meta-attempt-token", ATTEMPT),
+        ("x-oss-meta-photographer", "Alice"),
+    ];
+    for (name, value) in extra {
+        if let Some(existing) = headers
+            .iter_mut()
+            .find(|(existing, _)| existing.eq_ignore_ascii_case(name))
+        {
+            existing.1 = value;
+        } else {
+            headers.push((name, value));
+        }
+    }
+    ok(&headers, "")
+}
+
+fn manual_destination_head(class: &str, extra: &[(&str, &str)]) -> String {
+    let mut headers = vec![
+        ("content-length", "42"),
+        ("etag", "\"NEW-ETAG\""),
+        ("last-modified", "Fri, 24 Feb 2012 06:07:48 GMT"),
+        ("x-oss-storage-class", class),
+        ("x-oss-object-type", "Normal"),
+        ("x-oss-hash-crc64ecma", "123456789"),
+        ("content-type", "image/x-nikon-nef"),
+        ("cache-control", "max-age=60"),
+        ("content-disposition", "attachment; filename=\"a.NEF\""),
+        ("content-encoding", "identity"),
+        ("content-language", "en-US"),
+        ("expires", "Wed, 21 Oct 2026 07:28:00 GMT"),
+        ("x-oss-meta-sha256", SHA256),
+        ("x-oss-meta-attempt-token", ATTEMPT),
+        ("x-oss-meta-photographer", "Alice"),
+    ];
+    headers.extend_from_slice(extra);
+    ok(&headers, "")
+}
+
+fn copy_result() -> &'static str {
+    r#"<CopyObjectResult>
+  <ETag>"NEW-ETAG"</ETag>
+  <LastModified>2018-12-28T09:41:56.000Z</LastModified>
+</CopyObjectResult>"#
+}
+
+fn manual_request<'a>(
+    key: &'a ObjectKey,
+    source_class: StorageClass,
+    class: StorageClass,
+    expected: &'a ObjectIdentity,
+) -> ManualCopyRequest<'a> {
+    ManualCopyRequest {
+        key,
+        class,
+        expected_source_class: source_class,
+        expected,
+        max_bytes: 1_000_000_000,
+    }
+}
+
+#[tokio::test]
+async fn manual_copy_preserves_exact_standard_and_user_metadata_with_acl_and_no_tags() {
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("public-read"),
+        manual_source_head(&[]),
+        ok(&[], copy_result()),
+        manual_destination_head("DeepColdArchive", &[]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+
+    let result = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.identity.etag.as_deref(), Some("\"NEW-ETAG\""));
+
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[0].method(), "GET");
+    assert_eq!(requests[0].path(), format!("/{BUCKET}/?versioning"));
+    assert_eq!(requests[1].method(), "GET");
+    assert_eq!(
+        requests[1].path(),
+        format!("/{BUCKET}/library/raw/a.NEF?acl")
+    );
+    assert_eq!(requests[2].method(), "HEAD");
+    assert_eq!(requests[3].method(), "PUT");
+    assert_eq!(requests[4].method(), "HEAD");
+
+    let copy = &requests[3];
+    assert_eq!(
+        copy.header("x-oss-copy-source"),
+        Some("/objport-loopback-bucket/library/raw/a.NEF")
+    );
+    assert_eq!(
+        copy.header("x-oss-copy-source-if-match"),
+        Some("\"SRCETAG\"")
+    );
+    assert_eq!(copy.header("x-oss-metadata-directive"), Some("REPLACE"));
+    assert_eq!(copy.header("content-type"), Some("image/x-nikon-nef"));
+    assert_eq!(copy.header("cache-control"), Some("max-age=60"));
+    assert_eq!(
+        copy.header("content-disposition"),
+        Some("attachment; filename=\"a.NEF\"")
+    );
+    assert_eq!(copy.header("content-encoding"), Some("identity"));
+    assert_eq!(copy.header("content-language"), Some("en-US"));
+    assert_eq!(
+        copy.header("expires"),
+        Some("Wed, 21 Oct 2026 07:28:00 GMT")
+    );
+    assert_eq!(copy.header("x-oss-meta-sha256"), Some(SHA256));
+    assert_eq!(copy.header("x-oss-meta-attempt-token"), Some(ATTEMPT));
+    assert_eq!(copy.header("x-oss-meta-photographer"), Some("Alice"));
+    assert_eq!(copy.header("x-oss-object-acl"), Some("public-read"));
+    assert_eq!(copy.header("x-oss-storage-class"), Some("DeepColdArchive"));
+    // Tags use the provider's Copy default; no tagging operation is added.
+    assert!(copy.header("x-oss-tagging").is_none());
+    assert!(copy.header("x-oss-tagging-directive").is_none());
+    // A truly plaintext source must not cause a fabricated SSE header.
+    assert!(copy.header("x-oss-server-side-encryption").is_none());
+    // Same-key copy must not turn on its own overwrite protection.
+    assert!(copy.header("x-oss-forbid-overwrite").is_none());
+}
+
+#[tokio::test]
+async fn manual_copy_accepts_an_external_object_without_a_local_crc_receipt() {
+    let head_without_crc =
+        manual_source_head(&[]).replace("x-oss-hash-crc64ecma: 123456789\r\n", "");
+    let post_without_crc =
+        manual_destination_head("Archive", &[]).replace("x-oss-hash-crc64ecma: 123456789\r\n", "");
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        head_without_crc,
+        ok(&[], copy_result()),
+        post_without_crc,
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let result = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::Archive,
+            &expected,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.identity.etag.as_deref(), Some("\"NEW-ETAG\""));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[3].method(), "PUT");
+}
+
+#[tokio::test]
+async fn manual_copy_reapplies_aes256_and_kms_key_id_explicitly() {
+    let aes_server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("x-oss-server-side-encryption", "AES256")]),
+        ok(&[("x-oss-server-side-encryption", "AES256")], copy_result()),
+        manual_destination_head("Archive", &[("x-oss-server-side-encryption", "AES256")]),
+    ])
+    .await;
+    let aes_storage = adapter(&aes_server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    aes_storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::Archive,
+            &expected,
+        ))
+        .await
+        .unwrap();
+    let requests = recorded(&aes_server);
+    assert_eq!(
+        requests[3].header("x-oss-server-side-encryption"),
+        Some("AES256")
+    );
+
+    let kms_server = mock(vec![
+        never_versioned(),
+        acl_response("default"),
+        manual_source_head(&[
+            ("x-oss-server-side-encryption", "KMS"),
+            ("x-oss-server-side-encryption-key-id", "key-1"),
+        ]),
+        ok(
+            &[
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "key-1"),
+            ],
+            copy_result(),
+        ),
+        manual_destination_head(
+            "ColdArchive",
+            &[
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "key-1"),
+            ],
+        ),
+    ])
+    .await;
+    let kms_storage = adapter(&kms_server);
+    kms_storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::ColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap();
+    let requests = recorded(&kms_server);
+    assert_eq!(
+        requests[3].header("x-oss-server-side-encryption"),
+        Some("KMS")
+    );
+    assert_eq!(
+        requests[3].header("x-oss-server-side-encryption-key-id"),
+        Some("key-1")
+    );
+    assert_eq!(requests[3].header("x-oss-object-acl"), Some("default"));
+}
+
+#[tokio::test]
+async fn manual_copy_skips_acl_denial_unknown_and_unparseable_without_a_copy() {
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+
+    let denied = mock(vec![
+        never_versioned(),
+        response(
+            "403 Forbidden",
+            &[
+                (
+                    "x-oss-err",
+                    &base64(b"<Error><Code>AccessDenied</Code></Error>"),
+                ),
+                ("x-oss-request-id", "acl-403"),
+            ],
+            "",
+        ),
+    ])
+    .await;
+    let storage = adapter(&denied);
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("permission denied"));
+    let requests = recorded(&denied);
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.method() == "GET"));
+
+    let unknown = mock(vec![never_versioned(), acl_response("team-only")]).await;
+    let storage = adapter(&unknown);
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("documented values"));
+    assert_eq!(unknown.requests.lock().unwrap().len(), 2);
+
+    let malformed = mock(vec![
+        never_versioned(),
+        ok(
+            &[],
+            "<AccessControlPolicy><AccessControlList></AccessControlList></AccessControlPolicy>",
+        ),
+    ])
+    .await;
+    let storage = adapter(&malformed);
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("could not be read exactly"));
+    assert_eq!(malformed.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn manual_copy_skips_unrepresentable_metadata_and_unsupported_encryption() {
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+
+    let persistent = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("x-oss-persistent-headers", "x-test:dmFsdWU=")]),
+    ])
+    .await;
+    let storage = adapter(&persistent);
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("metadata"));
+    let requests = recorded(&persistent);
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.method() != "PUT"));
+
+    for encryption in [
+        ("x-oss-server-side-encryption", "SM4"),
+        ("x-oss-server-side-encryption", "KMS"),
+        ("x-oss-server-side-data-encryption", "SM4"),
+    ] {
+        let server = mock(vec![
+            never_versioned(),
+            acl_response("private"),
+            manual_source_head(&[encryption]),
+        ])
+        .await;
+        let storage = adapter(&server);
+        let error = storage
+            .copy_manual(manual_request(
+                &key(),
+                StorageClass::Standard,
+                StorageClass::DeepColdArchive,
+                &expected,
+            ))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, StorageError::Unsupported { .. }));
+        assert!(error.to_string().contains("encryption"));
+        assert!(server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|request| request.method() != "PUT"));
+    }
+}
+
+#[tokio::test]
+async fn manual_copy_refuses_a_versioned_bucket_before_reading_the_source() {
+    let server = mock(vec![versioning_enabled()]).await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("versioning"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method(), "GET");
+    assert_eq!(requests[0].path(), format!("/{BUCKET}/?versioning"));
+}
+
+#[tokio::test]
+async fn manual_copy_refuses_oversize_before_any_copy() {
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("content-length", "1000000001")]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("exceeds"));
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.method() != "PUT"));
+}
+
+#[tokio::test]
+async fn manual_copy_stale_expected_identity_is_a_conflict_before_any_put() {
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("etag", "\"FRESH-ETAG\"")]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Conflict { .. }));
+    assert!(error.to_string().contains("identity changed"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.method() != "PUT"));
+}
+
+#[tokio::test]
+async fn manual_copy_412_is_a_conflict_not_success_and_is_not_retried() {
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[]),
+        response(
+            "412 Precondition Failed",
+            &[
+                (
+                    "x-oss-err",
+                    &base64(b"<Error><Code>PreconditionFailed</Code></Error>"),
+                ),
+                ("x-oss-request-id", "copy-412"),
+            ],
+            "",
+        ),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Conflict { .. }));
+    assert!(error.to_string().contains("412"));
+    assert!(error.to_string().contains("no copy was applied"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method() == "PUT")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn manual_copy_post_head_metadata_mismatch_is_not_success() {
+    let mut mismatched = manual_destination_head("DeepColdArchive", &[]);
+    // Replace the exact Content-Type the source copy replayed.
+    mismatched = mismatched.replace("image/x-nikon-nef", "text/plain");
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[]),
+        ok(&[], copy_result()),
+        mismatched,
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Integrity { .. }));
+    assert!(error.to_string().contains("metadata did not match"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method() == "PUT")
+            .count(),
+        1,
+        "a post-copy mismatch must not be retried"
+    );
+}
+
+#[tokio::test]
+async fn manual_copy_refuses_an_archive_expected_source_class_before_any_request() {
+    // The planner excludes archive-class sources; the adapter must not widen
+    // that gate even if a caller supplies one. Extra mock responses would only
+    // be consumed if the defensive gate were removed.
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[]),
+        ok(&[], copy_result()),
+        manual_destination_head("DeepColdArchive", &[]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Archive,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("not eligible"));
+    assert!(recorded(&server).is_empty());
+}
+
+#[tokio::test]
+async fn manual_copy_accepts_an_ia_source_class_without_widening_the_gate() {
+    // The planner's eligible source set is Standard or IA. Keep IA working;
+    // the archive classes are refused below.
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("x-oss-storage-class", "IA")]),
+        ok(&[], copy_result()),
+        manual_destination_head("DeepColdArchive", &[]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let result = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Ia,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result.identity.etag.as_deref(), Some("\"NEW-ETAG\""));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 5);
+    assert_eq!(
+        requests[3].header("x-oss-storage-class"),
+        Some("DeepColdArchive")
+    );
+}
+
+#[tokio::test]
+async fn manual_copy_lifecycle_class_change_with_same_etag_is_a_conflict_before_copy() {
+    // A lifecycle transition can change the class while the ETag stays the
+    // same. The fresh HEAD must be compared with the preflight class, not
+    // trusted because the identity still matches.
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("x-oss-storage-class", "IA")]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Conflict { .. }));
+    assert!(error.to_string().contains("storage class changed"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.method() != "PUT"));
+}
+
+#[tokio::test]
+async fn manual_copy_defensively_refuses_a_fresh_archive_class_even_with_the_same_etag() {
+    // The ETag matches the preflight, but a lifecycle change made the source an
+    // archive class. The adapter must still refuse rather than copy it.
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("x-oss-storage-class", "Archive")]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("archive-class"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.method() != "PUT"));
+}
+
+/// An SSE key id without an encryption algorithm is an ambiguous raw SSE
+/// observation: the SDK parses the algorithm as absent even though the key id
+/// is present, so ordinary HEAD would treat the source as plaintext. Since SDK
+/// pin 2be39c38d783932fc098c5d57ea85f5984c5c3c3, `replayable_copy_metadata`
+/// withholds its snapshot for an orphan `x-oss-server-side-encryption-key-id`,
+/// so `send_with_copy_metadata` returns `None` and the adapter refuses before
+/// any copy.
+#[tokio::test]
+async fn manual_copy_refuses_orphan_sse_before_any_copy() {
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[("x-oss-server-side-encryption-key-id", "key-1")]),
+        ok(&[], copy_result()),
+        manual_destination_head("DeepColdArchive", &[]),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    assert!(error.to_string().contains("metadata"));
+    let requests = recorded(&server);
+    assert_eq!(requests.len(), 3);
+    assert!(requests.iter().all(|request| request.method() != "PUT"));
+}
+
+#[tokio::test]
+async fn manual_copy_plaintext_to_encrypted_destination_is_not_success() {
+    // The automatic transition accepts a plaintext source encrypted by bucket
+    // defaults; a manual preserved copy promises exact preservation and must
+    // reject that outcome.
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[]),
+        ok(&[], copy_result()),
+        manual_destination_head(
+            "DeepColdArchive",
+            &[("x-oss-server-side-encryption", "AES256")],
+        ),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Integrity { .. }));
+    assert!(error.to_string().contains("exact source encryption"));
+    let requests = recorded(&server);
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.method() == "PUT")
+            .count(),
+        1,
+        "an exact-preservation mismatch must not be retried"
+    );
+}
+
+#[tokio::test]
+async fn manual_copy_rejects_extra_destination_data_encryption() {
+    // CopyObject cannot replay server-side data encryption. A destination that
+    // reports it is not exact preservation, even when the algorithm matches.
+    // The opt-in HEAD snapshot is withheld for data encryption, so the
+    // post-copy exact-metadata comparison is the first check to reject it.
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[]),
+        ok(&[], copy_result()),
+        manual_destination_head(
+            "DeepColdArchive",
+            &[("x-oss-server-side-data-encryption", "SM4")],
+        ),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Integrity { .. }));
+    assert!(error.to_string().contains("metadata did not match"));
+    assert_eq!(
+        recorded(&server)
+            .iter()
+            .filter(|request| request.method() == "PUT")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn manual_copy_rejects_a_changed_kms_key_id() {
+    let server = mock(vec![
+        never_versioned(),
+        acl_response("private"),
+        manual_source_head(&[
+            ("x-oss-server-side-encryption", "KMS"),
+            ("x-oss-server-side-encryption-key-id", "key-1"),
+        ]),
+        ok(
+            &[
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "key-1"),
+            ],
+            copy_result(),
+        ),
+        manual_destination_head(
+            "DeepColdArchive",
+            &[
+                ("x-oss-server-side-encryption", "KMS"),
+                ("x-oss-server-side-encryption-key-id", "key-2"),
+            ],
+        ),
+    ])
+    .await;
+    let storage = adapter(&server);
+    let expected = ObjectIdentity {
+        etag: Some("\"SRCETAG\"".into()),
+        version_id: None,
+    };
+    let error = storage
+        .copy_manual(manual_request(
+            &key(),
+            StorageClass::Standard,
+            StorageClass::DeepColdArchive,
+            &expected,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Integrity { .. }));
+    assert!(error.to_string().contains("exact source encryption"));
+    assert_eq!(
+        recorded(&server)
+            .iter()
+            .filter(|request| request.method() == "PUT")
+            .count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn manual_copy_check_is_read_only_and_reports_acl_refusals() {
+    let eligible = mock(vec![manual_source_head(&[]), acl_response("public-read")]).await;
+    let storage = adapter(&eligible);
+    let check = storage
+        .check_manual_copy(ManualCopyCheckRequest {
+            key: &key(),
+            class: StorageClass::DeepColdArchive,
+        })
+        .await
+        .unwrap();
+    assert_eq!(check, ManualCopyCheck::Eligible);
+    let requests = recorded(&eligible);
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|request| request.method() != "PUT"));
+
+    let unknown = mock(vec![manual_source_head(&[]), acl_response("team-only")]).await;
+    let storage = adapter(&unknown);
+    let check = storage
+        .check_manual_copy(ManualCopyCheckRequest {
+            key: &key(),
+            class: StorageClass::DeepColdArchive,
+        })
+        .await
+        .unwrap();
+    match check {
+        ManualCopyCheck::Ineligible { reason } => {
+            assert!(reason.contains("documented values"));
+        }
+        ManualCopyCheck::Eligible => panic!("unknown ACL must not be eligible"),
+    }
+    assert!(unknown
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.method() != "PUT"));
 }
 
 async fn complete_one(

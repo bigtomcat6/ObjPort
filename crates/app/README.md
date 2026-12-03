@@ -24,6 +24,25 @@ member of the repository workspace and builds against `objport-core` and the
   accounts, buckets, objects, a fake bridge/provider and temporary settings. A
   release build rejects `--features demo`.
 
+### Demo scenarios and views
+
+Set `OBJPORT_DEMO=1` plus these optional switches:
+
+| Variable | Meaning |
+|---|---|
+| `OBJPORT_DEMO_SCENARIO` | `en-light` (default), `zh-light`, `dark`, `empty`, or `first-run` |
+| `OBJPORT_DEMO_VIEW` | `main` (default), `breadcrumb`, `upload`, or `connection` |
+| `OBJPORT_DEMO_MANY` | `1` adds the 1,001-object fixture to `many-demo` |
+| `OBJPORT_DEMO_PAGE_SIZE` | Listing page size, 1–10,000 |
+
+`empty` is a connected workspace with an empty bucket selected (an empty
+folder). `first-run` (aliases: `onboarding`, `zero-connection`) has no
+connection profile, no synthetic account, bucket, object, transfer, log, secret
+or footer account; it exercises the shell's production zero-connection
+onboarding state. With `first-run`, only `main` and `connection` are meaningful
+views; `breadcrumb` and `upload` fall back to the empty main screen because no
+workspace target exists.
+
 ## What is wired
 
 Wired in this build:

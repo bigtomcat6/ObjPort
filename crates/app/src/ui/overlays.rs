@@ -237,6 +237,39 @@ impl ObjPortApp {
                         tr(locale, "class.skippedCount"),
                         format_count(plan.skipped().len() as u64)
                     )));
+                if can_confirm {
+                    // The disclosure stays directly above the key list so it
+                    // remains visible before the confirmation click.
+                    summary = summary.child(
+                        div()
+                            .text_color(colors.warn)
+                            .text_size(px(12.0))
+                            .child(tr(locale, "class.preservedAclDisclosure")),
+                    );
+                    // The eligible set is exactly the planned moves, including
+                    // every key expanded from a selected folder. It is shown
+                    // before the confirmation click; the body scrolls under a
+                    // pinned action row so a long list cannot hide the buttons.
+                    summary = summary
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(format!(
+                                    "{}: {}",
+                                    tr(locale, "class.eligibleKeys"),
+                                    format_count(plan.moves().len() as u64)
+                                )),
+                        )
+                        .child(
+                            v_flex()
+                                .id("class-eligible-keys")
+                                .gap_1()
+                                .whitespace_normal()
+                                .text_size(px(11.0))
+                                .children(plan.moves().iter().map(|entry| entry.key.clone())),
+                        );
+                }
                 if !plan.skipped().is_empty() {
                     summary = summary.child(
                         div()
@@ -301,13 +334,19 @@ impl ObjPortApp {
                     description,
                     generation,
                 });
-                summary.child(self.modal_actions(
+                let actions = self.modal_actions(
                     colors,
                     "dialog.cancel",
                     "class.confirm",
                     can_confirm,
                     false,
                     cx,
+                );
+                // Reuse the existing bounded body + pinned action row so the
+                // exact key list never pushes the buttons off screen.
+                v_flex().child(crate::ui::dialogs::common::framed_dialog_body(
+                    summary.into_any_element(),
+                    actions.into_any_element(),
                 ))
             }
             None => {

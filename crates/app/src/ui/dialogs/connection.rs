@@ -3,7 +3,7 @@
 //!
 //! The dialog owns only non-secret fields and a transient masked secret
 //! input. It never reads or persists a credential; a successful
-//! [`ConnectionTester`] probe is required before Save is enabled. The typed
+//! [`ConnectionTester`] probe is required before Save can succeed. The typed
 //! outcome is delivered to the shell, which performs the actual
 //! `ConnectionSettings` mutation (and Keychain work) on a worker thread.
 
@@ -28,13 +28,13 @@ use crate::connections::{
 use crate::credentials::SecretString;
 use crate::i18n::{tr, Locale};
 use crate::ui::dialogs::common::{
-    action_button, action_row, checkbox_line, choice_card, error_banner, form, input_field, note,
-    present_dialog, secondary_button, section, success, summary_row, text_input, warning,
-    DialogColors, WIDE_DIALOG_WIDTH,
+    action_button, action_row, button_text, checkbox_line, choice_card, error_banner, form,
+    input_field, note, present_dialog, secondary_button, section, success, summary_row, text_input,
+    warning, DialogColors, WIDE_DIALOG_WIDTH,
 };
 use crate::ui::dialogs::state::{
     connection_for_test, connection_issue_key, connection_save_allowed, first_issue, manual_bucket,
-    masked_access_key, secret_state, ProbeFailureKind, ProbeState, SecretState,
+    masked_access_key, secret_state, FieldValidation, ProbeFailureKind, ProbeState, SecretState,
 };
 
 // ---------------------------------------------------------------------------
@@ -192,6 +192,9 @@ struct ConnectionDialog {
     delete_acknowledged: bool,
     delete_error: Option<&'static str>,
     form_error: Option<&'static str>,
+    /// A new form shows no field errors until the field is blurred or the
+    /// operator explicitly saves.
+    validation: FieldValidation,
 
     subscriptions: Vec<Subscription>,
 }
@@ -296,23 +299,33 @@ impl ConnectionDialog {
             delete_acknowledged: false,
             delete_error: None,
             form_error: None,
+            validation: FieldValidation::default(),
             subscriptions: Vec::new(),
         };
-        let watch = [
-            &this.label,
-            &this.access_key_id,
-            &this.secret,
-            &this.default_region,
-            &this.custom_endpoint,
+        let watch: [(&'static str, &Entity<InputState>); 5] = [
+            ("label", &this.label),
+            ("access_key_id", &this.access_key_id),
+            ("secret", &this.secret),
+            ("default_region", &this.default_region),
+            ("endpoint", &this.custom_endpoint),
         ];
-        for input in watch {
+        for (field, input) in watch {
             this.subscriptions.push(cx.subscribe(
                 input,
-                |this: &mut Self, _, event: &InputEvent, cx| {
-                    if matches!(event, InputEvent::Change) {
+                move |this: &mut Self, _, event: &InputEvent, cx| match event {
+                    InputEvent::Change => {
                         this.invalidate_probe();
                         cx.notify();
                     }
+                    InputEvent::Blur => {
+                        // An untouched field must not show an error merely
+                        // because the form is still empty; a blur makes that
+                        // field's current issue visible. The secret reads its
+                        // localized required error from `SecretState` below.
+                        this.validation.blur(field);
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             ));
         }
@@ -395,6 +408,9 @@ impl ConnectionDialog {
     }
 
     fn start_test(&mut self, cx: &mut Context<Self>) {
+        // Test is gated by `can_test`, so an invalid draft or missing required
+        // secret never reaches this action. Do not reveal every field here:
+        // that would turn Test into a global validation trigger.
         let draft = match self.validated_draft(cx) {
             Ok(draft) => draft,
             Err(issues) => {
@@ -511,13 +527,19 @@ impl Render for ConnectionDialog {
         let editing = self.editing.is_some();
 
         let issues = self.validated_draft(cx).err().unwrap_or_default();
+        let validation = self.validation.clone();
         let issue_for = |field: &str| {
+            if !validation.visible(field) {
+                return None;
+            }
             issues
                 .iter()
                 .find(|issue| issue.field == field)
                 .map(|_| tr(locale, connection_issue_key(field)).to_owned())
         };
         let secret_state = self.current_secret_state(cx);
+        let secret_issue =
+            secret_issue_key(&validation, secret_state).map(|key| tr(locale, key).to_owned());
         let can_test = self.can_test(cx);
 
         if self.confirming_delete {
@@ -641,7 +663,7 @@ impl Render for ConnectionDialog {
                 "connection.secret",
                 &self.secret,
                 Some(secret_help.into()),
-                None,
+                secret_issue.map(Into::into),
                 colors,
             ),
             input_field(
@@ -789,7 +811,7 @@ impl Render for ConnectionDialog {
             )
             .child(
                 Button::new("connection-add-bucket")
-                    .label(tr(locale, "connection.addBucket"))
+                    .child(button_text(tr(locale, "connection.addBucket")))
                     .on_click({
                         let view = cx.entity().clone();
                         move |_, window, cx| {
@@ -878,7 +900,7 @@ impl Render for ConnectionDialog {
         body = body.child(
             div().flex().items_center().gap_2().child(
                 Button::new("connection-test")
-                    .label(tr(locale, "dialog.test"))
+                    .child(button_text(tr(locale, "dialog.test")))
                     .disabled(!can_test)
                     .on_click({
                         let view = cx.entity().clone();
@@ -913,7 +935,7 @@ impl super::common::DialogEntity for ConnectionDialog {
     /// The save/test/delete row for the current form or the delete-confirmation
     /// row. Both variants are pinned in the dialog footer so they stay visible
     /// while the (tall) form body scrolls in a short window.
-    fn footer(&self, view: Entity<Self>, cx: &App) -> Option<AnyElement> {
+    fn footer(&self, view: Entity<Self>, _cx: &App) -> Option<AnyElement> {
         let locale = self.locale;
         let primary_key = if self.confirming_delete {
             "connection.deleteConfirm"
@@ -939,7 +961,7 @@ impl super::common::DialogEntity for ConnectionDialog {
             }
         };
         if self.confirming_delete {
-            let can_delete = self.delete_acknowledged;
+            let can_delete = self.delete_acknowledged && self.sender.is_some();
             return Some(
                 action_row(
                     locale,
@@ -994,7 +1016,10 @@ impl super::common::DialogEntity for ConnectionDialog {
                 locale,
                 "connection",
                 primary_key,
-                self.can_save(cx),
+                // Save stays clickable while the form is incomplete so the
+                // operator can see every issue. `submit` still enforces the
+                // draft, secret, successful-test and persistence guards.
+                self.sender.is_some(),
                 false,
                 extra,
                 cancel,
@@ -1005,6 +1030,11 @@ impl super::common::DialogEntity for ConnectionDialog {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) -> bool {
+        // A dialog that already emitted its outcome must not emit or close a
+        // second time, even if Enter or a stale click arrives before teardown.
+        if self.sender.is_none() {
+            return false;
+        }
         if self.confirming_delete {
             if !self.delete_acknowledged {
                 self.delete_error = Some("connection.deleteAcknowledge");
@@ -1017,6 +1047,9 @@ impl super::common::DialogEntity for ConnectionDialog {
             self.emit(ConnectionDialogOutcome::Delete { id: id.clone() });
             return true;
         }
+        // An explicit Save reveals every field issue, so a rejected save is
+        // never silent even when no field was blurred first.
+        self.validation.reveal_all();
         let draft = match self.validated_draft(cx) {
             Ok(draft) => draft,
             Err(issues) => {
@@ -1059,6 +1092,13 @@ impl super::common::DialogEntity for ConnectionDialog {
         self.emit(ConnectionDialogOutcome::Cancelled);
         cx.notify();
     }
+}
+
+/// The localized error shown under the secret field once the operator has
+/// blurred it or attempted Save. A reusable saved secret never shows this.
+fn secret_issue_key(validation: &FieldValidation, secret: SecretState) -> Option<&'static str> {
+    (validation.visible("secret") && secret == SecretState::Required)
+        .then_some("connection.error.secret")
 }
 
 fn probe_failure_kind(kind: ConnectionProbeFailureKind) -> ProbeFailureKind {
@@ -1134,6 +1174,51 @@ mod tests {
                 truncated: false,
             });
             receiver
+        }
+    }
+
+    #[test]
+    fn blank_required_secret_is_quiet_until_blur_or_save() {
+        let hidden = FieldValidation::default();
+        assert_eq!(
+            secret_issue_key(&hidden, SecretState::Required),
+            None,
+            "a freshly opened form must not show the secret error"
+        );
+
+        let mut blurred = hidden.clone();
+        blurred.blur("secret");
+        assert_eq!(
+            secret_issue_key(&blurred, SecretState::Required),
+            Some("connection.error.secret")
+        );
+
+        let mut saved = FieldValidation::default();
+        saved.reveal_all();
+        assert_eq!(
+            secret_issue_key(&saved, SecretState::Required),
+            Some("connection.error.secret")
+        );
+        assert_eq!(
+            secret_issue_key(&saved, SecretState::SavedSecretAllowed),
+            None,
+            "an edit reusing the saved secret must not show a required-secret error"
+        );
+    }
+
+    #[test]
+    fn every_connection_field_can_reveal_its_issue_on_blur() {
+        let mut validation = FieldValidation::default();
+        for field in [
+            "label",
+            "access_key_id",
+            "secret",
+            "default_region",
+            "endpoint",
+        ] {
+            assert!(!validation.visible(field), "{field} starts hidden");
+            validation.blur(field);
+            assert!(validation.visible(field), "{field} follows its blur");
         }
     }
 

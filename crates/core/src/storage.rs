@@ -382,6 +382,48 @@ pub struct TransitionResult {
     pub identity: ObjectIdentity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManualCopyCheckRequest<'a> {
+    pub key: &'a ObjectKey,
+    pub class: StorageClass,
+}
+
+/// Read-only answer for a manual same-key copy. `Ineligible` is a definitive
+/// refusal before any mutation, with a safe user-visible reason. Adapters use
+/// it when the source ACL, metadata or encryption cannot be reproduced exactly.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ManualCopyCheck {
+    Eligible,
+    Ineligible { reason: String },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManualCopyRequest<'a> {
+    pub key: &'a ObjectKey,
+    pub class: StorageClass,
+    /// Source storage class observed by the caller's preflight. The adapter
+    /// must compare this with its fresh source HEAD immediately before the
+    /// copy: a different class is a conflict and no copy is sent, even when
+    /// the ETag is unchanged (for example a lifecycle class change).
+    ///
+    /// Archive-class sources are not eligible for this operation. The adapter
+    /// must refuse them before mutating even if the caller supplies one.
+    pub expected_source_class: StorageClass,
+    /// Identity observed by the caller's preflight. The adapter must still
+    /// read a fresh source HEAD immediately before the copy and use that
+    /// fresh ETag in the provider condition.
+    pub expected: &'a ObjectIdentity,
+    /// Conservative same-key copy bound. The adapter must refuse an oversize
+    /// source before sending a mutation.
+    pub max_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualCopyResult {
+    /// Identity of the copied object after the adapter's post-copy HEAD.
+    pub identity: ObjectIdentity,
+}
+
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("object missing: {key}")]
@@ -473,6 +515,61 @@ pub trait Storage: Send + Sync {
         &self,
         request: TransitionRequest<'_>,
     ) -> Result<TransitionResult, StorageError>;
+
+    /// Read-only preflight for a manual same-key copy of a selected object
+    /// that may not have local upload records. The adapter must read the exact
+    /// source object ACL, standard HTTP metadata and user metadata, and refuse
+    /// anything it cannot reapply exactly. It must not mutate provider state.
+    ///
+    /// The default is an explicit refusal, so an adapter that has not
+    /// implemented preserved copies is skipped rather than assumed safe.
+    async fn check_manual_copy(
+        &self,
+        request: ManualCopyCheckRequest<'_>,
+    ) -> Result<ManualCopyCheck, StorageError> {
+        let _ = request;
+        Err(StorageError::Unsupported {
+            message: "this adapter does not implement preserved manual copies".into(),
+        })
+    }
+
+    /// Manual same-key storage-class copy for an explicitly confirmed object.
+    /// Unlike [`Storage::copy_transition`], this path is not tied to an upload
+    /// manifest row. The adapter must:
+    ///
+    /// - verify the bucket has never enabled versioning;
+    /// - read the current source ACL and refuse (before writing) on denial,
+    ///   an unknown grant, or a missing/unparseable response;
+    /// - read the exact standard HTTP metadata and user metadata and reapply
+    ///   them with an explicit REPLACE directive;
+    /// - reapply a HEAD-observed AES256/KMS(+key id) protection explicitly and
+    ///   omit SSE only when the source is truly unencrypted;
+    /// - compare the caller's `expected_source_class` with the fresh source
+    ///   HEAD and refuse a changed source class before writing, even when the
+    ///   ETag is unchanged; also refuse an archive-class source as
+    ///   ineligible rather than widening the planner's gate;
+    /// - read a fresh source HEAD immediately before the copy and use its ETag
+    ///   in the provider source condition; never reuse `expected` as the wire
+    ///   condition without that fresh read;
+    /// - leave tags to the provider's documented Copy default;
+    /// - verify the destination with a post-copy HEAD and compare source and
+    ///   destination encryption exactly (plaintext stays plaintext, AES256
+    ///   stays AES256, KMS keeps the exact key id, and data encryption is
+    ///   rejected in either observation). Never reuse the automatic
+    ///   transition's tolerance for a manual preserved copy.
+    ///
+    /// A definitive refusal before any mutation must be `Unsupported` (with a
+    /// safe reason). A 412 source-condition failure and any post-copy
+    /// uncertainty are not success; the caller must not retry or roll back.
+    async fn copy_manual(
+        &self,
+        request: ManualCopyRequest<'_>,
+    ) -> Result<ManualCopyResult, StorageError> {
+        let _ = request;
+        Err(StorageError::Unsupported {
+            message: "this adapter does not implement preserved manual copies".into(),
+        })
+    }
 }
 
 /// Object-safe storage handle used by the engine and the GUI layer.

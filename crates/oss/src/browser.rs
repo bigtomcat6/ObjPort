@@ -25,9 +25,10 @@ use objport_core::browser::{
 };
 use objport_core::{
     AbortRequest, CompleteRequest, CompletedMultipart, HeadObject, HeadRequest, InitiateRequest,
-    InitiateResult, ListPartsPage, ListPartsRequest, ObjectKey, PrepareRequest, PreparedCreate,
-    Storage, StorageClass, StorageError, Target, TransitionRequest, TransitionResult,
-    UploadPartRequest, UploadedPart,
+    InitiateResult, ListPartsPage, ListPartsRequest, ManualCopyCheck, ManualCopyCheckRequest,
+    ManualCopyRequest, ManualCopyResult, ObjectKey, PrepareRequest, PreparedCreate, Storage,
+    StorageClass, StorageError, Target, TransitionRequest, TransitionResult, UploadPartRequest,
+    UploadedPart,
 };
 use oss_native_sdk::{Client, Credentials, ETag, ObjectSummary, RestoreInfo, RestoreTier};
 
@@ -870,6 +871,20 @@ impl Storage for OssBrowseStorage {
         request: TransitionRequest<'_>,
     ) -> Result<TransitionResult, StorageError> {
         self.upload.copy_transition(request).await
+    }
+
+    async fn check_manual_copy(
+        &self,
+        request: ManualCopyCheckRequest<'_>,
+    ) -> Result<ManualCopyCheck, StorageError> {
+        self.upload.check_manual_copy(request).await
+    }
+
+    async fn copy_manual(
+        &self,
+        request: ManualCopyRequest<'_>,
+    ) -> Result<ManualCopyResult, StorageError> {
+        self.upload.copy_manual(request).await
     }
 }
 

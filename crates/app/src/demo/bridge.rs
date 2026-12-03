@@ -55,17 +55,21 @@ impl DemoBridge {
             catalog: world.catalog.clone(),
             locale: world.request.locale,
         };
-        // The shell renders the header/footer from bridge events. Establish a
-        // synthetic connected state before the first frame instead of leaving a
-        // misleading "Not connected" label over demo data.
-        bridge.emit(BridgeEvent::ConnectionChanged {
-            mode: ConnectionMode::Connected,
-            detail: demo_message(
-                bridge.locale,
-                "Demo fixture connected in memory; no cloud request was made.",
-                "演示数据已在内存中连接；未发出任何云端请求。",
-            ),
-        });
+        // The shell renders the header/footer from bridge events. A populated
+        // fixture establishes a synthetic connected state before the first
+        // frame instead of leaving a misleading "Not connected" label over demo
+        // data. The zero-connection scenario must stay Not connected just like
+        // a production first launch.
+        if !bridge.catalog.accounts.is_empty() {
+            bridge.emit(BridgeEvent::ConnectionChanged {
+                mode: ConnectionMode::Connected,
+                detail: demo_message(
+                    bridge.locale,
+                    "Demo fixture connected in memory; no cloud request was made.",
+                    "演示数据已在内存中连接；未发出任何云端请求。",
+                ),
+            });
+        }
         bridge
     }
 
@@ -87,6 +91,18 @@ impl DemoBridge {
     }
 
     fn begin_connect(&self) {
+        if self.catalog.accounts.is_empty() {
+            // The zero-connection fixture has no saved account to connect as.
+            self.emit(BridgeEvent::ConnectionChanged {
+                mode: ConnectionMode::NotConnected,
+                detail: demo_message(
+                    self.locale,
+                    "No demo connection is saved; the zero-connection state stays empty.",
+                    "演示中没有已保存的连接；零连接状态保持不变。",
+                ),
+            });
+            return;
+        }
         self.emit(BridgeEvent::ConnectionChanged {
             mode: ConnectionMode::Connected,
             detail: demo_message(
@@ -308,8 +324,20 @@ impl DemoBridge {
             }
             BridgeCommand::Resume => {
                 self.emit(BridgeEvent::ConnectionChanged {
-                    mode: ConnectionMode::Connected,
-                    detail: demo_message(self.locale, "Demo resumed.", "演示已继续。"),
+                    mode: if self.catalog.accounts.is_empty() {
+                        ConnectionMode::NotConnected
+                    } else {
+                        ConnectionMode::Connected
+                    },
+                    detail: if self.catalog.accounts.is_empty() {
+                        demo_message(
+                            self.locale,
+                            "No demo connection exists; nothing was resumed.",
+                            "演示中没有连接；没有可继续的会话。",
+                        )
+                    } else {
+                        demo_message(self.locale, "Demo resumed.", "演示已继续。")
+                    },
                 });
             }
             BridgeCommand::UploadStart(request) => self.begin_upload(*request),

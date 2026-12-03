@@ -157,6 +157,11 @@ pub const STATUS_HEIGHT: f32 = 24.0;
 pub const RADIUS_SMALL: f32 = 4.0;
 pub const RADIUS: f32 = 6.0;
 
+/// Column widths for the object table.
+pub const OBJECT_SIZE_COLUMN: f32 = 84.0;
+pub const OBJECT_CLASS_COLUMN: f32 = 150.0;
+pub const OBJECT_MODIFIED_COLUMN: f32 = 140.0;
+
 /// The green status dot from the design reference.
 pub fn status_dot() -> Hsla {
     rgb(0x7EE2A8)

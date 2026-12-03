@@ -1009,6 +1009,14 @@ impl DemoCredentialStore {
             secrets: Mutex::new(secrets),
         }
     }
+
+    /// No synthetic secret at all, used by the zero-connection first-run
+    /// scenario so it cannot imply a saved account.
+    pub fn empty() -> Self {
+        Self {
+            secrets: Mutex::new(BTreeMap::new()),
+        }
+    }
 }
 
 impl Default for DemoCredentialStore {

@@ -25,13 +25,13 @@ use crate::jobs::UploadLifecycle;
 use crate::jobs::{scan_local, DuplicatePolicy, LocalScanRequest, LocalScanResult};
 use crate::scan::ScannedFile;
 use crate::ui::dialogs::common::{
-    action_row, choice_card, class_label, note, present_dialog, section, summary_row, warning,
-    DialogColors, WIDE_DIALOG_WIDTH,
+    action_row, button_text, choice_card_with_value, class_label, note, present_dialog, section,
+    summary_row, warning, DialogColors, WIDE_DIALOG_WIDTH,
 };
 use crate::ui::dialogs::state::{
     available_write_modes, fill, scanned_files, selectable_classes, upload_can_submit,
-    upload_estimate_view, upload_lifecycle, upload_part_problem, UploadClassCapability,
-    UploadCostBasis,
+    upload_class_card, upload_estimate_view, upload_lifecycle, upload_part_problem,
+    UploadClassCapability, UploadCostBasis,
 };
 
 pub struct UploadTarget {
@@ -322,7 +322,7 @@ impl Render for UploadDialog {
                         .gap_2()
                         .child(
                             Button::new("upload-add-files")
-                                .label(tr(locale, "upload.addFiles"))
+                                .child(button_text(tr(locale, "upload.addFiles")))
                                 .disabled(self.scanning)
                                 .on_click({
                                     let view = cx.entity().clone();
@@ -333,7 +333,7 @@ impl Render for UploadDialog {
                         )
                         .child(
                             Button::new("upload-add-folder")
-                                .label(tr(locale, "upload.addFolder"))
+                                .child(button_text(tr(locale, "upload.addFolder")))
                                 .disabled(self.scanning)
                                 .on_click({
                                     let view = cx.entity().clone();
@@ -344,7 +344,7 @@ impl Render for UploadDialog {
                         )
                         .child(
                             Button::new("upload-rescan")
-                                .label(tr(locale, "upload.rescan"))
+                                .child(button_text(tr(locale, "upload.rescan")))
                                 .disabled(self.scanning || self.picked_paths.is_empty())
                                 .on_click({
                                     let view = cx.entity().clone();
@@ -451,16 +451,20 @@ impl Render for UploadDialog {
             .map(|capability| {
                 let class = capability.class;
                 let title = class_label(locale, class).to_owned();
-                let description = if class == objport_core::StorageClass::Standard {
-                    Some(tr(locale, "upload.classStandardDesc").to_owned())
-                } else {
-                    Some(tr(locale, "upload.classArchiveDesc").to_owned())
-                };
+                let card = upload_class_card(class);
+                let description = tr(locale, card.description_key).to_owned();
+                let price = card.price_cny_per_gb_month.map(|price| {
+                    fill(
+                        tr(locale, "upload.classPrice"),
+                        &[("price", price.to_owned())],
+                    )
+                });
                 let class_id: SharedString = format!("upload-class-{}", class.as_str()).into();
-                choice_card(
+                choice_card_with_value(
                     class_id,
                     title.into(),
-                    description.map(Into::into),
+                    Some(description.into()),
+                    price.map(Into::into),
                     self.class == class,
                     false,
                     colors,
@@ -484,7 +488,10 @@ impl Render for UploadDialog {
             .collect::<Vec<_>>();
         body = body.child(section(
             tr(locale, "upload.storageClass").into(),
-            v_flex().gap_2().children(class_cards),
+            v_flex().gap_2().children(class_cards).child(note(
+                tr(locale, "upload.classPriceCaveat").to_owned(),
+                colors,
+            )),
             colors,
         ));
 
@@ -645,17 +652,26 @@ impl Render for UploadDialog {
             .child(summary_row(
                 tr(locale, "upload.estimate").into(),
                 match estimate.cost.basis {
-                    UploadCostBasis::StandardUpload => tr(locale, "upload.estimateStandard"),
+                    UploadCostBasis::StandardUpload => {
+                        tr(locale, "upload.estimateStandard").to_owned()
+                    }
                     UploadCostBasis::StandardThenConvert => {
-                        tr(locale, "upload.estimateStandardThenConvert")
+                        tr(locale, "upload.estimateStandardThenConvert").to_owned()
                     }
-                    UploadCostBasis::DirectDeepColdArchive => {
-                        tr(locale, "upload.estimateDirectDeepCold")
-                    }
+                    UploadCostBasis::DirectDeepColdArchive => fill(
+                        tr(locale, "upload.estimateDirectDeepCold"),
+                        &[(
+                            "class",
+                            class_label(locale, objport_core::StorageClass::DeepColdArchive)
+                                .to_owned(),
+                        )],
+                    ),
                     UploadCostBasis::DirectClassRateUnrecorded => {
-                        tr(locale, "upload.estimateDirectUnrecorded")
+                        tr(locale, "upload.estimateDirectUnrecorded").to_owned()
                     }
-                    UploadCostBasis::BucketLifecycle => tr(locale, "upload.estimateLifecycle"),
+                    UploadCostBasis::BucketLifecycle => {
+                        tr(locale, "upload.estimateLifecycle").to_owned()
+                    }
                 }
                 .into(),
                 colors,
@@ -854,5 +870,35 @@ mod tests {
         }
         assert_eq!(policy_label(DuplicatePolicy::Skip), "skip");
         assert_eq!(policy_label(DuplicatePolicy::Rename), "rename");
+    }
+
+    #[test]
+    fn estimate_labels_use_user_facing_request_and_class_names() {
+        for key in [
+            "upload.requests",
+            "upload.heads",
+            "upload.headsCount",
+            "upload.estimateDirectDeepCold",
+            "upload.estimateDirectUnrecorded",
+            "upload.costUnrecorded",
+            "upload.estimateExcludes",
+        ] {
+            for locale in [Locale::En, Locale::Zh] {
+                let text = tr(locale, key);
+                for developer_wording in ["PUT", "HEAD", "DeepColdArchive"] {
+                    assert!(
+                        !text.contains(developer_wording),
+                        "{key} for {locale:?} contains {developer_wording}"
+                    );
+                }
+            }
+        }
+
+        let template = tr(Locale::En, "upload.estimateDirectDeepCold");
+        assert!(template.contains("{class}"));
+        let class = class_label(Locale::En, objport_core::StorageClass::DeepColdArchive);
+        let rendered = fill(template, &[("class", class.to_owned())]);
+        assert!(rendered.contains(class));
+        assert!(!rendered.contains("DeepColdArchive"));
     }
 }

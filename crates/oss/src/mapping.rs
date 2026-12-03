@@ -132,10 +132,15 @@ pub(crate) fn copy_encryption(
     }
 }
 
-/// Whether a copy response demonstrates that source encryption was preserved.
-/// An unencrypted source may become encrypted through bucket defaults; that is
-/// not a loss, so it is accepted. A missing or different destination algorithm
-/// for an encrypted source is rejected.
+/// Whether a copy response demonstrates that source encryption was preserved
+/// by the automatic app-owned transition. An unencrypted source may become
+/// encrypted through bucket defaults; that is not a loss, so it is accepted.
+/// A missing or different destination algorithm for an encrypted source is
+/// rejected.
+///
+/// A manual preserved copy must use [`manual_copy_encryption_preserved`]
+/// instead: that path promises exact preservation and cannot borrow this
+/// tolerance.
 pub(crate) fn copy_encryption_preserved(
     source: Option<&ServerSideEncryption>,
     copied: Option<&ServerSideEncryption>,
@@ -143,6 +148,47 @@ pub(crate) fn copy_encryption_preserved(
     match source {
         None => true,
         Some(source) => copied == Some(source),
+    }
+}
+
+/// Whether a post-copy HEAD proves that a manual preserved copy reproduced the
+/// source protection exactly.
+///
+/// This comparison is deliberately stricter than [`copy_encryption_preserved`]
+/// because a manual copy's contract is exact preservation:
+///
+/// - a plaintext source must remain plaintext (a bucket-default AES256 result
+///   is a mismatch, not acceptable tolerance);
+/// - an AES256 source must report AES256;
+/// - a KMS source must report the same explicit key id, never only the
+///   algorithm;
+/// - server-side data encryption cannot be replayed by `CopyObject`, so its
+///   presence in either the source or the destination observation is a
+///   mismatch.
+pub(crate) fn manual_copy_encryption_preserved(
+    source: &HeadObjectResponse,
+    destination: &HeadObjectResponse,
+) -> bool {
+    if source.server_side_data_encryption.is_some()
+        || destination.server_side_data_encryption.is_some()
+    {
+        return false;
+    }
+    match (
+        source.server_side_encryption.as_ref(),
+        destination.server_side_encryption.as_ref(),
+    ) {
+        (None, None) => true,
+        (Some(ServerSideEncryption::Aes256), Some(ServerSideEncryption::Aes256)) => true,
+        (
+            Some(ServerSideEncryption::Kms {
+                key_id: Some(source_key_id),
+            }),
+            Some(ServerSideEncryption::Kms {
+                key_id: Some(destination_key_id),
+            }),
+        ) => !source_key_id.trim().is_empty() && source_key_id == destination_key_id,
+        _ => false,
     }
 }
 
@@ -282,6 +328,17 @@ mod tests {
         assert!(copy_encryption(&response).is_err());
     }
 
+    fn head_with_encryption(
+        encryption: Option<ServerSideEncryption>,
+        data_encryption: Option<&str>,
+    ) -> HeadObjectResponse {
+        HeadObjectResponse {
+            server_side_encryption: encryption,
+            server_side_data_encryption: data_encryption.map(ToOwned::to_owned),
+            ..HeadObjectResponse::default()
+        }
+    }
+
     #[test]
     fn encryption_preservation_requires_exact_destination_algorithm() {
         let aes = ServerSideEncryption::Aes256;
@@ -292,6 +349,80 @@ mod tests {
         assert!(!copy_encryption_preserved(
             Some(&aes),
             Some(&ServerSideEncryption::Sm4)
+        ));
+    }
+
+    #[test]
+    fn manual_encryption_preservation_is_exact_without_the_automatic_tolerance() {
+        // The automatic transition tolerates a plaintext source becoming
+        // encrypted through bucket defaults. A manual preserved copy must not.
+        assert!(copy_encryption_preserved(
+            None,
+            Some(&ServerSideEncryption::Aes256)
+        ));
+        assert!(!manual_copy_encryption_preserved(
+            &head_with_encryption(None, None),
+            &head_with_encryption(Some(ServerSideEncryption::Aes256), None),
+        ));
+
+        assert!(manual_copy_encryption_preserved(
+            &head_with_encryption(None, None),
+            &head_with_encryption(None, None),
+        ));
+        assert!(manual_copy_encryption_preserved(
+            &head_with_encryption(Some(ServerSideEncryption::Aes256), None),
+            &head_with_encryption(Some(ServerSideEncryption::Aes256), None),
+        ));
+        assert!(!manual_copy_encryption_preserved(
+            &head_with_encryption(Some(ServerSideEncryption::Aes256), None),
+            &head_with_encryption(None, None),
+        ));
+
+        let source_kms = head_with_encryption(
+            Some(ServerSideEncryption::Kms {
+                key_id: Some("key-1".into()),
+            }),
+            None,
+        );
+        assert!(manual_copy_encryption_preserved(
+            &source_kms,
+            &head_with_encryption(
+                Some(ServerSideEncryption::Kms {
+                    key_id: Some("key-1".into()),
+                }),
+                None,
+            ),
+        ));
+        for destination in [
+            ServerSideEncryption::Kms {
+                key_id: Some("key-2".into()),
+            },
+            ServerSideEncryption::Kms { key_id: None },
+            ServerSideEncryption::Aes256,
+        ] {
+            assert!(!manual_copy_encryption_preserved(
+                &source_kms,
+                &head_with_encryption(Some(destination), None),
+            ));
+        }
+        // A KMS source without an explicit key id can never prove exact
+        // preservation, even when the destination repeats the same ambiguity.
+        let orphan_kms =
+            head_with_encryption(Some(ServerSideEncryption::Kms { key_id: None }), None);
+        assert!(!manual_copy_encryption_preserved(&orphan_kms, &orphan_kms));
+
+        // Server-side data encryption is rejected in either snapshot.
+        assert!(!manual_copy_encryption_preserved(
+            &head_with_encryption(Some(ServerSideEncryption::Aes256), Some("SM4")),
+            &head_with_encryption(Some(ServerSideEncryption::Aes256), None),
+        ));
+        assert!(!manual_copy_encryption_preserved(
+            &head_with_encryption(None, None),
+            &head_with_encryption(None, Some("SM4")),
+        ));
+        assert!(!manual_copy_encryption_preserved(
+            &head_with_encryption(None, None),
+            &head_with_encryption(Some(ServerSideEncryption::Other("custom".into())), None),
         ));
     }
 }

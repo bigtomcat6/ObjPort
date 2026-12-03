@@ -10,7 +10,9 @@ use objport_core::{
     PrepareRequest, StorageClass, UploadPartRequest,
 };
 
-use crate::bridge::{BatchRequest, BridgeCommand, BridgeEvent, ItemPhase, ScopeToken};
+use crate::bridge::{
+    BatchRequest, BridgeCommand, BridgeEvent, ConnectionMode, ItemPhase, ScopeToken,
+};
 use crate::credentials::{AccessCredentials, CredentialStore, SecretString};
 use crate::scan::ScannedFile;
 
@@ -34,6 +36,24 @@ fn scenario_and_view_parsing_is_aliased() {
         DemoRequest::parse("empty").unwrap().scenario,
         DemoScenario::Empty
     );
+    for alias in [
+        "first-run",
+        "first run",
+        "first_launch",
+        "onboarding",
+        "zero-connection",
+        "no connections",
+    ] {
+        let request = DemoRequest::parse(alias).unwrap();
+        assert_eq!(
+            request.scenario,
+            DemoScenario::FirstRun,
+            "alias {alias:?} must select the zero-connection scenario"
+        );
+        assert_eq!(request.locale, DemoLocale::En);
+        assert_eq!(request.theme, DemoTheme::Light);
+        assert_eq!(request.view, DemoView::Main);
+    }
     assert!(DemoRequest::parse("en-light").unwrap().locale == DemoLocale::En);
     assert!(DemoRequest::parse("zh-empty").unwrap().locale == DemoLocale::Zh);
     assert!(DemoRequest::parse("neon").is_err());
@@ -284,6 +304,112 @@ fn empty_scenario_has_no_objects_or_transfers() {
         .objects()
         .is_empty());
     let state = world.seed_browser_state();
+    assert!(state.rows().is_empty());
+    assert_eq!(state.selection_count(), 0);
+}
+
+#[test]
+fn first_run_scenario_has_no_connections_or_fabricated_workspace() {
+    let world = world(DemoScenario::FirstRun);
+    assert!(world.catalog.accounts.is_empty());
+    assert_eq!(world.catalog.buckets().count(), 0);
+    assert!(world.connections.connections.is_empty());
+    assert!(world.connections.favorites.is_empty());
+    assert_eq!(
+        world.connections,
+        crate::connections::ConnectionsProfile::default()
+    );
+    assert_eq!(world.settings, crate::settings::AppSettings::default());
+    assert!(world.catalog.transfers.is_empty());
+    assert!(world.catalog.logs.is_empty());
+    assert!(world.catalog.fragments.is_empty());
+    assert!(world.catalog.many_objects.is_none());
+    assert!(world.catalog.browse.account_id.is_empty());
+    assert!(world.catalog.browse.bucket.is_empty());
+    assert!(world.catalog.browse.prefix.is_empty());
+    assert!(world.catalog.browse.selected_key.is_none());
+    assert!(matches!(world.catalog.initial, DemoInitialState::Browse(_)));
+
+    let state = world.seed_browser_state();
+    assert!(state.tree_rows().is_empty());
+    assert!(state.tabs().is_empty());
+    assert!(state.rows().is_empty());
+    assert!(state.breadcrumbs().is_empty());
+    assert!(state.active_folder().is_none());
+    assert_eq!(state.selection_count(), 0);
+}
+
+#[test]
+fn first_run_has_no_secret_and_does_not_claim_a_connection() {
+    let world = world(DemoScenario::FirstRun);
+    assert!(world
+        .credentials()
+        .load(DEMO_ACCESS_KEY_1)
+        .unwrap()
+        .is_none());
+    assert!(world.default_discovery().is_none());
+    assert!(world.default_browse(PHOTO_ARCHIVE).is_none());
+
+    let bridge = world.bridge();
+    let events = bridge.recent_events();
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        BridgeEvent::ConnectionChanged {
+            mode: ConnectionMode::Connected,
+            ..
+        }
+    )));
+    let _ = bridge.send(BridgeCommand::Connect {
+        settings: world.settings.clone(),
+        credentials: AccessCredentials::new(
+            DEMO_ACCESS_KEY_1,
+            SecretString::new(DEMO_SECRET_SENTINEL),
+        ),
+        scope: ScopeToken::from_settings(&world.settings, ""),
+    });
+    assert!(!bridge.recent_events().iter().any(|event| matches!(
+        event,
+        BridgeEvent::ConnectionChanged {
+            mode: ConnectionMode::Connected,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn first_run_view_connection_opens_setup_over_an_empty_workspace() {
+    let request = DemoRequest {
+        scenario: DemoScenario::FirstRun,
+        view: DemoView::Connection,
+        ..DemoRequest::from_scenario(DemoScenario::FirstRun)
+    };
+    let world = DemoWorld::new(request).unwrap();
+    assert!(world.catalog.accounts.is_empty());
+    assert!(matches!(
+        world.catalog.initial,
+        DemoInitialState::Connection(DemoConnectionSelection {
+            provider: DemoProvider::AliyunOss
+        })
+    ));
+    assert!(world.catalog.initial_browse().account_id.is_empty());
+}
+
+#[test]
+fn empty_folder_scenario_is_preserved_alongside_first_run() {
+    let world = world(DemoScenario::Empty);
+    assert_eq!(world.catalog.accounts.len(), 3);
+    assert!(!world.connections.connections.is_empty());
+    assert!(world.catalog.transfers.is_empty());
+    assert!(world.catalog.fragments.is_empty());
+    assert!(world
+        .catalog
+        .bucket(PERSONAL_ACCOUNT, EMPTY_DEMO)
+        .unwrap()
+        .objects()
+        .is_empty());
+    let state = world.seed_browser_state();
+    assert!(!state.tree_rows().is_empty());
+    assert_eq!(state.tabs().len(), 1);
     assert!(state.rows().is_empty());
     assert_eq!(state.selection_count(), 0);
 }

@@ -20,10 +20,11 @@ use objport_core::browser::{
 };
 use objport_core::{
     AbortRequest, Checksum, CompleteRequest, CompletedMultipart, Engine, EngineConfig, HeadObject,
-    HeadRequest, InitiateRequest, InitiateResult, ListPartsPage, ListPartsRequest, ObjectIdentity,
-    ObjectKey, PortableMetadata, PrepareRequest, PreparedCreate, ScanPlanner, Storage,
-    StorageClass, StorageError, StorageHandle, Target, TransitionRequest, TransitionResult,
-    UploadPartRequest, UploadedPart,
+    HeadRequest, InitiateRequest, InitiateResult, ListPartsPage, ListPartsRequest, ManualCopyCheck,
+    ManualCopyCheckRequest, ManualCopyRequest, ManualCopyResult, ObjectIdentity, ObjectKey,
+    PortableMetadata, PrepareRequest, PreparedCreate, ScanPlanner, Storage, StorageClass,
+    StorageError, StorageHandle, Target, TransitionRequest, TransitionResult, UploadPartRequest,
+    UploadedPart,
 };
 
 use crate::fake_storage::FakeStorage;
@@ -64,12 +65,15 @@ struct BrowserState {
     restore_calls: Vec<(String, u32, RestorePriority)>,
     get_range_calls: Vec<(String, u64)>,
     aborts: Vec<(String, String)>,
+    manual_copy_calls: Vec<String>,
 }
 
 struct FakeBrowser {
     target: Target,
     state: Mutex<BrowserState>,
     delete_failure: Mutex<Option<BrowseError>>,
+    manual_copy_failure: Mutex<Option<StorageError>>,
+    manual_copy_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl FakeBrowser {
@@ -78,6 +82,8 @@ impl FakeBrowser {
             target: Target::new("fake-oss", "objport-test", "cn-hangzhou").unwrap(),
             state: Mutex::new(BrowserState::default()),
             delete_failure: Mutex::new(None),
+            manual_copy_failure: Mutex::new(None),
+            manual_copy_gate: Mutex::new(None),
         }
     }
 
@@ -119,6 +125,28 @@ impl FakeBrowser {
 
     fn fail_next_delete(&self, error: BrowseError) {
         *self.delete_failure.lock().unwrap() = Some(error);
+    }
+
+    fn fail_next_manual_copy(&self, error: StorageError) {
+        *self.manual_copy_failure.lock().unwrap() = Some(error);
+    }
+
+    fn gate_next_manual_copy(&self, release: std::sync::mpsc::Receiver<()>) {
+        *self.manual_copy_gate.lock().unwrap() = Some(release);
+    }
+
+    fn manual_copies(&self) -> Vec<String> {
+        self.state.lock().unwrap().manual_copy_calls.clone()
+    }
+
+    /// Mutate an object out-of-band to model a remote ACL/metadata/content
+    /// change after an upload. The planner never reads the local manifest for a
+    /// manual class change, so the changed remote values are what get copied.
+    fn mutate_remote_bytes(&self, key: &str, bytes: &[u8]) {
+        if let Some(object) = self.state.lock().unwrap().objects.get_mut(key) {
+            object.data = bytes.to_vec();
+            object.identity.etag = Some(format!("mutated-{key}"));
+        }
     }
 
     fn add_fragment(&self, key: &str, upload_id: &str) {
@@ -269,6 +297,68 @@ impl Storage for FakeBrowser {
         object.class = request.class;
         object.identity.version_id = Some("copy".into());
         Ok(TransitionResult {
+            identity: object.identity.clone(),
+        })
+    }
+
+    async fn check_manual_copy(
+        &self,
+        request: ManualCopyCheckRequest<'_>,
+    ) -> Result<ManualCopyCheck, StorageError> {
+        let state = self.state.lock().unwrap();
+        match state.objects.get(request.key.as_str()) {
+            None => Err(StorageError::MissingObject {
+                key: request.key.as_str().to_owned(),
+            }),
+            Some(object) if object.class == request.class => Ok(ManualCopyCheck::Ineligible {
+                reason: "object already has the selected class".into(),
+            }),
+            Some(_) => Ok(ManualCopyCheck::Eligible),
+        }
+    }
+
+    async fn copy_manual(
+        &self,
+        request: ManualCopyRequest<'_>,
+    ) -> Result<ManualCopyResult, StorageError> {
+        self.state
+            .lock()
+            .unwrap()
+            .manual_copy_calls
+            .push(request.key.as_str().to_owned());
+        // Optional deterministic hold so a test can observe a pause between the
+        // copy start and its outcome.
+        let gate = self.manual_copy_gate.lock().unwrap().take();
+        if let Some(release) = gate {
+            let _ = release.recv();
+        }
+        if let Some(error) = self.manual_copy_failure.lock().unwrap().take() {
+            return Err(error);
+        }
+        let mut state = self.state.lock().unwrap();
+        let object = state.objects.get_mut(request.key.as_str()).ok_or_else(|| {
+            StorageError::MissingObject {
+                key: request.key.as_str().to_owned(),
+            }
+        })?;
+        if object.identity != *request.expected {
+            return Err(StorageError::Conflict {
+                message: "source identity changed before the preserved copy".into(),
+            });
+        }
+        if object.class != request.expected_source_class {
+            return Err(StorageError::Conflict {
+                message: "source storage class changed before the preserved copy".into(),
+            });
+        }
+        if object.class == request.class {
+            return Err(StorageError::Conflict {
+                message: "source already has the requested class".into(),
+            });
+        }
+        object.class = request.class;
+        object.identity.version_id = Some("manual-copy".into());
+        Ok(ManualCopyResult {
             identity: object.identity.clone(),
         })
     }
@@ -867,7 +957,7 @@ fn restore_skips_ongoing_and_already_restored() {
 }
 
 #[test]
-fn change_class_requires_app_owned_verified_engine_row_and_confirmation() {
+fn change_class_routes_every_selected_object_through_preserved_copy() {
     let temp = tempfile::tempdir().unwrap();
     let storage = FakeStorage::new().handle();
     let engine = engine_for(storage.clone(), temp.path());
@@ -877,11 +967,14 @@ fn change_class_requires_app_owned_verified_engine_row_and_confirmation() {
     let report = engine.scan(&planner, &source, "photos/2024").unwrap();
     run(engine.upload_key(&report.keys[0])).unwrap();
     let browser = FakeBrowser::new().handle();
+    // This key has a verified local receipt, but its remote bytes/ACL/metadata
+    // may have changed since. Manual selection must not trust the receipt.
     browser.put(
         "photos/2024/move.raw",
         &vec![9_u8; 300 * 1024],
         StorageClass::Standard,
     );
+    browser.mutate_remote_bytes("photos/2024/move.raw", b"changed after upload");
     browser.put(
         "photos/2024/external.raw",
         b"external",
@@ -903,23 +996,191 @@ fn change_class_requires_app_owned_verified_engine_row_and_confirmation() {
             .await
     })
     .unwrap();
-    assert_eq!(plan.moves().len(), 1);
-    assert_eq!(plan.moves()[0].size, 300 * 1024);
+    // Origin does not matter: the app-owned receipt and the external object are
+    // both eligible, and both are planned for the same preserved copy.
+    let mut planned: Vec<&str> = plan
+        .moves()
+        .iter()
+        .map(|entry| entry.key.as_str())
+        .collect();
+    planned.sort();
+    assert_eq!(
+        planned,
+        vec!["photos/2024/external.raw", "photos/2024/move.raw"]
+    );
     assert!(plan
         .skipped()
         .iter()
         .any(|skip| skip.key.ends_with("/already-archive.raw")
             && skip.reason.contains("archive-class")));
-    assert!(plan
-        .skipped()
-        .iter()
-        .any(|skip| skip.key.contains("external.raw")));
     assert!(queue.submit_change_class(plan.clone()).is_err());
     let id = queue.submit_change_class(plan.confirm()).unwrap();
     let job = wait_for_job(&queue, id, Duration::from_secs(5)).unwrap();
     assert_eq!(job.phase, JobPhase::Completed, "{}", job.message);
+    let mut copied = browser.manual_copies();
+    copied.sort();
     assert_eq!(
-        storage.object_class("photos/2024/move.raw").unwrap(),
+        copied,
+        vec!["photos/2024/external.raw", "photos/2024/move.raw"]
+    );
+    // The guarded upload-engine transition is never used for a manual change.
+    assert_eq!(storage.copy_count(), 0);
+    assert_eq!(
+        browser.object("photos/2024/move.raw").unwrap().class,
+        StorageClass::DeepColdArchive
+    );
+    assert_eq!(
+        browser.object("photos/2024/external.raw").unwrap().class,
+        StorageClass::DeepColdArchive
+    );
+    queue.shutdown();
+}
+
+#[test]
+fn paused_started_class_change_requires_fresh_preflight_and_is_not_replayed() {
+    let browser = FakeBrowser::new().handle();
+    browser.put("photos/2024/a.raw", b"a", StorageClass::Standard);
+    browser.put("photos/2024/b.raw", b"b", StorageClass::Standard);
+    let queue = queue_with(browser.clone(), None);
+    let plan = run(async {
+        queue
+            .planner()
+            .plan_change_class(crate::jobs::ChangeClassRequest::new(
+                vec!["photos/2024/".into()],
+                StorageClass::DeepColdArchive,
+            ))
+            .await
+    })
+    .unwrap();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    browser.gate_next_manual_copy(release_rx);
+    let id = queue.submit_change_class(plan.confirm()).unwrap();
+    // Hold the first copy open so the pause lands after work has started.
+    assert!(wait_until(
+        || !browser.manual_copies().is_empty(),
+        Duration::from_secs(2)
+    ));
+    queue.pause_all();
+    release_tx.send(()).unwrap();
+    let job = wait_for_job(&queue, id, Duration::from_secs(3)).unwrap();
+    assert_eq!(job.phase, JobPhase::NeedsAttention, "{}", job.message);
+    assert!(job.message.contains("not attempted"), "{}", job.message);
+    assert!(job.message.contains("b.raw"), "{}", job.message);
+    assert!(queue
+        .logs()
+        .iter()
+        .any(|log| log.message == "Not attempted after pause: photos/2024/b.raw"));
+    // The finished first key keeps its outcome; the second stays untouched.
+    assert_eq!(
+        browser.manual_copies(),
+        vec!["photos/2024/a.raw".to_owned()]
+    );
+    assert_eq!(
+        browser.object("photos/2024/a.raw").unwrap().class,
+        StorageClass::DeepColdArchive
+    );
+    assert_eq!(
+        browser.object("photos/2024/b.raw").unwrap().class,
+        StorageClass::Standard
+    );
+    // Retry and resume must not replay the started plan.
+    queue.retry_failed();
+    queue.resume_all();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        browser.manual_copies(),
+        vec!["photos/2024/a.raw".to_owned()]
+    );
+    assert_eq!(queue.job(id).unwrap().phase, JobPhase::NeedsAttention);
+    queue.shutdown();
+}
+
+#[test]
+fn failed_class_change_is_not_replayed_by_retry() {
+    let browser = FakeBrowser::new().handle();
+    browser.put("photos/2024/a.raw", b"a", StorageClass::Standard);
+    let queue = queue_with(browser.clone(), None);
+    let plan = run(async {
+        queue
+            .planner()
+            .plan_change_class(crate::jobs::ChangeClassRequest::new(
+                vec!["photos/2024/a.raw".into()],
+                StorageClass::DeepColdArchive,
+            ))
+            .await
+    })
+    .unwrap();
+    browser.fail_next_manual_copy(StorageError::Transient {
+        message: "copy response was lost after the request was sent".into(),
+    });
+    let id = queue.submit_change_class(plan.confirm()).unwrap();
+    let job = wait_for_job(&queue, id, Duration::from_secs(3)).unwrap();
+    assert_eq!(job.phase, JobPhase::Failed, "{}", job.message);
+    assert!(queue
+        .logs()
+        .iter()
+        .any(|log| log.message.contains("outcome must be checked")));
+    assert_eq!(
+        browser.manual_copies(),
+        vec!["photos/2024/a.raw".to_owned()]
+    );
+    assert_eq!(
+        browser.object("photos/2024/a.raw").unwrap().class,
+        StorageClass::Standard
+    );
+    // An uncertain copy is never replayed by Retry Failed.
+    queue.retry_failed();
+    assert!(wait_until(
+        || queue
+            .logs()
+            .iter()
+            .any(|log| log.message.contains("were not replayed")),
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        browser.manual_copies(),
+        vec!["photos/2024/a.raw".to_owned()]
+    );
+    assert_eq!(queue.job(id).unwrap().phase, JobPhase::Failed);
+    queue.shutdown();
+}
+
+#[test]
+fn paused_before_start_class_change_resumes_once() {
+    let browser = FakeBrowser::new().handle();
+    browser.put("photos/2024/a.raw", b"a", StorageClass::Standard);
+    let queue = queue_with(browser.clone(), None);
+    let plan = run(async {
+        queue
+            .planner()
+            .plan_change_class(crate::jobs::ChangeClassRequest::new(
+                vec!["photos/2024/a.raw".into()],
+                StorageClass::DeepColdArchive,
+            ))
+            .await
+    })
+    .unwrap();
+    queue.pause_all();
+    let id = queue.submit_change_class(plan.confirm()).unwrap();
+    assert!(wait_until(
+        || matches!(
+            queue.job(id).map(|job| job.phase),
+            Some(JobPhase::Queued) | Some(JobPhase::Paused)
+        ),
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(browser.manual_copies().is_empty());
+    queue.resume_all();
+    let job = wait_for_job(&queue, id, Duration::from_secs(3)).unwrap();
+    assert_eq!(job.phase, JobPhase::Completed, "{}", job.message);
+    assert_eq!(
+        browser.manual_copies(),
+        vec!["photos/2024/a.raw".to_owned()]
+    );
+    assert_eq!(
+        browser.object("photos/2024/a.raw").unwrap().class,
         StorageClass::DeepColdArchive
     );
     queue.shutdown();
