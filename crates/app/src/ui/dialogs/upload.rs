@@ -191,7 +191,6 @@ impl UploadDialog {
         }
         self.picked_paths = paths.clone();
         self.selection = None;
-        self.selection = None;
         self.error = None;
         let prefix = self.target.prefix.clone();
         let policy = self.duplicate_policy;

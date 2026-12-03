@@ -348,7 +348,7 @@ pub fn upload_dialog(
                     )
                 })
                 .child(
-                    Button::new(SharedString::from(format!("upload-remove-{}", group.name)))
+                    Button::new(SharedString::from(format!("upload-remove-{}", group.id)))
                         .label(tr(locale, "dialog.remove"))
                         .on_click({
                             let callback = on_event.clone();
@@ -446,11 +446,11 @@ pub fn upload_dialog(
             .write_modes
             .iter()
             .map(|row| {
-                let id = row.name.clone();
+                let id = row.id.clone();
                 v_flex()
                     .gap_1()
                     .child(
-                        Radio::new(SharedString::from(format!("upload-mode-{}", row.name)))
+                        Radio::new(SharedString::from(format!("upload-mode-{}", row.id)))
                             .label(row.name.clone())
                             .checked(row.selected)
                             .on_click({

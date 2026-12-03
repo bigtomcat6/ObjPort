@@ -772,57 +772,10 @@ pub fn restore_request(
 // Change storage class dialog
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChangeClassSkips {
-    pub already_target: usize,
-    pub oversize: usize,
-    pub archived: usize,
-}
-
-impl ChangeClassSkips {
-    pub fn total(self) -> usize {
-        self.already_target + self.oversize + self.archived
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangeClassPreview {
-    pub target: StorageClass,
-    pub moves: usize,
-    pub move_bytes: u64,
-    pub folders: usize,
-    pub skipped: ChangeClassSkips,
-    pub max_bytes: Option<u64>,
-    pub target_min_days: Option<u32>,
-    pub source_min_days_moves: usize,
-    pub standard_source_moves: usize,
-    pub capability: bool,
-}
-
-impl ChangeClassPreview {
-    pub fn can_submit(&self) -> bool {
-        self.capability
-            && self.target != StorageClass::Standard
-            && self.max_bytes.is_some()
-            && (self.moves > 0 || self.folders > 0)
-    }
-
-    pub fn known_requests(&self) -> u64 {
-        self.moves as u64
-    }
-
-    /// The jobs planner bills one CopyObject per planned move at the paper
-    /// Standard PUT rate. Folder descendants are added by preflight.
-    pub fn paper_fee_cny(&self) -> Option<f64> {
-        if self.moves == 0 || self.folders > 0 || self.standard_source_moves != self.moves {
-            return None;
-        }
-        Some(self.moves as f64 / 10_000.0 * STANDARD_PUT_CNY_PER_10K)
-    }
-}
-
+/// Target classes the selector may offer. A missing conservative same-key
+/// copy limit disables the flow too, because the jobs preflight refuses it.
 pub fn available_change_targets(capabilities: &BrowseCapabilities) -> Vec<StorageClass> {
-    if !capabilities.change_class {
+    if !capabilities.change_class || capabilities.max_change_class_bytes.is_none() {
         return Vec::new();
     }
     let mut result = Vec::new();
@@ -832,81 +785,6 @@ pub fn available_change_targets(capabilities: &BrowseCapabilities) -> Vec<Storag
         }
     }
     result
-}
-
-pub fn change_class_preview(
-    candidates: &[BrowseObject],
-    capabilities: &BrowseCapabilities,
-    target: StorageClass,
-) -> ChangeClassPreview {
-    let mut moves = 0usize;
-    let mut move_bytes = 0u64;
-    let mut folders = 0usize;
-    let mut skipped = ChangeClassSkips::default();
-    let mut source_min_days_moves = 0usize;
-    let mut standard_source_moves = 0usize;
-    let max_bytes = capabilities.max_change_class_bytes;
-    let capability = capabilities.change_class
-        && capabilities.change_classes.contains(&target)
-        && target != StorageClass::Standard;
-
-    for candidate in candidates {
-        if candidate.is_folder || candidate.key.ends_with('/') {
-            folders += 1;
-            continue;
-        }
-        if candidate.class == target {
-            skipped.already_target += 1;
-            continue;
-        }
-        let Some(limit) = max_bytes else {
-            skipped.oversize += 1;
-            continue;
-        };
-        if candidate.size > limit {
-            skipped.oversize += 1;
-            continue;
-        }
-        if is_archive_class(candidate.class) && candidate.restore != RestoreState::NotApplicable {
-            skipped.archived += 1;
-            continue;
-        }
-        moves += 1;
-        move_bytes = move_bytes.saturating_add(candidate.size);
-        if candidate.class == StorageClass::Standard {
-            standard_source_moves += 1;
-        }
-        if early_storage_days(candidate.class).is_some() {
-            source_min_days_moves += 1;
-        }
-    }
-
-    ChangeClassPreview {
-        target,
-        moves,
-        move_bytes,
-        folders,
-        skipped,
-        max_bytes,
-        target_min_days: early_storage_days(target),
-        source_min_days_moves,
-        standard_source_moves,
-        capability,
-    }
-}
-
-pub fn change_class_request(
-    preview: &ChangeClassPreview,
-    candidates: &[BrowseObject],
-) -> Option<crate::jobs::ChangeClassRequest> {
-    if !preview.can_submit() {
-        return None;
-    }
-    Some(crate::jobs::ChangeClassRequest {
-        keys: candidates.iter().map(|row| row.key.clone()).collect(),
-        recursive_folders: true,
-        target_class: preview.target,
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,41 +1184,6 @@ mod tests {
     }
 
     #[test]
-    fn change_fee_is_only_estimated_for_standard_sources_without_folders() {
-        let candidates = [
-            object(
-                "a.bin",
-                10,
-                StorageClass::Standard,
-                RestoreState::NotApplicable,
-            ),
-            object(
-                "b.bin",
-                20,
-                StorageClass::Standard,
-                RestoreState::NotApplicable,
-            ),
-        ];
-        let preview = change_class_preview(&candidates, &capabilities(), StorageClass::Archive);
-        assert_eq!(preview.moves, 2);
-        assert_eq!(preview.standard_source_moves, 2);
-        assert!(preview.paper_fee_cny().is_some());
-
-        let mixed = [
-            object(
-                "a.bin",
-                10,
-                StorageClass::Standard,
-                RestoreState::NotApplicable,
-            ),
-            object("b.bin", 20, StorageClass::Ia, RestoreState::NotApplicable),
-        ];
-        let preview = change_class_preview(&mixed, &capabilities(), StorageClass::Archive);
-        assert_eq!(preview.standard_source_moves, 1);
-        assert!(preview.paper_fee_cny().is_none());
-    }
-
-    #[test]
     fn restore_all_running_has_nothing_to_submit() {
         let candidates = [object(
             "a.bin",
@@ -1513,70 +1356,28 @@ mod tests {
     }
 
     #[test]
-    fn change_class_preview_skips_oversize_already_and_archived() {
-        let candidates = [
-            object(
-                "move.bin",
-                10,
-                StorageClass::Standard,
-                RestoreState::NotApplicable,
-            ),
-            object(
-                "same.bin",
-                10,
+    fn change_targets_exclude_standard_and_need_the_copy_limit() {
+        assert_eq!(
+            available_change_targets(&capabilities()),
+            vec![
+                StorageClass::Ia,
                 StorageClass::Archive,
-                RestoreState::NotApplicable,
-            ),
-            object(
-                "big.bin",
-                capabilities().max_change_class_bytes.unwrap() + 1,
-                StorageClass::Standard,
-                RestoreState::NotApplicable,
-            ),
-            object(
-                "cold.bin",
-                10,
                 StorageClass::ColdArchive,
-                RestoreState::NotRestored,
-            ),
-            folder("folder/"),
-        ];
-        let preview = change_class_preview(&candidates, &capabilities(), StorageClass::Archive);
-        assert_eq!(preview.moves, 1);
-        assert_eq!(preview.move_bytes, 10);
-        assert_eq!(preview.folders, 1);
-        assert_eq!(preview.skipped.already_target, 1);
-        assert_eq!(preview.skipped.oversize, 1);
-        assert_eq!(preview.skipped.archived, 1);
-        assert_eq!(preview.target_min_days, Some(60));
-        assert_eq!(preview.source_min_days_moves, 0);
-        assert!(preview.can_submit());
-        assert!(preview.paper_fee_cny().is_none());
-        let request = change_class_request(&preview, &candidates).unwrap();
-        assert_eq!(request.target_class, StorageClass::Archive);
-        assert!(request.recursive_folders);
-        assert_eq!(request.keys.len(), candidates.len());
-    }
+                StorageClass::DeepColdArchive,
+            ]
+        );
 
-    #[test]
-    fn standard_is_not_a_change_target_and_missing_limit_blocks() {
-        let candidates = [object(
-            "move.bin",
-            10,
-            StorageClass::Standard,
-            RestoreState::NotApplicable,
-        )];
-        let mut caps = capabilities();
-        caps.max_change_class_bytes = None;
-        let preview = change_class_preview(&candidates, &caps, StorageClass::Archive);
-        assert!(!preview.can_submit());
-        assert_eq!(preview.skipped.oversize, 1);
-        assert!(change_class_request(&preview, &candidates).is_none());
+        let mut no_limit = capabilities();
+        no_limit.max_change_class_bytes = None;
+        assert!(available_change_targets(&no_limit).is_empty());
+
         let mut no_transition = capabilities();
         no_transition.change_class = false;
-        let preview = change_class_preview(&candidates, &no_transition, StorageClass::Archive);
-        assert!(!preview.capability);
         assert!(available_change_targets(&no_transition).is_empty());
+
+        let mut standard_only = capabilities();
+        standard_only.change_classes = vec![StorageClass::Standard];
+        assert!(available_change_targets(&standard_only).is_empty());
     }
 
     #[test]

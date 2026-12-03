@@ -6,11 +6,12 @@ use gpui::{prelude::*, App, Context, Render, SharedString, Window};
 use gpui_component::{v_flex, WindowExt as _};
 use objport_core::StorageClass;
 
+use crate::estimate::format_bytes;
 use crate::i18n::{tr, Locale};
 use crate::jobs::BrowseCapabilities;
 use crate::ui::dialogs::common::{
-    action_row, choice_card, class_label, note, present_dialog, DialogColors, DialogEntity,
-    WIDE_DIALOG_WIDTH,
+    action_row, choice_card, class_label, note, present_dialog, section, warning, DialogColors,
+    DialogEntity, WIDE_DIALOG_WIDTH,
 };
 use crate::ui::dialogs::state::{available_change_targets, fill};
 
@@ -68,56 +69,92 @@ impl Render for ChangeClassDialog {
         let colors = DialogColors::from_app(cx);
         let locale = self.locale;
         let view = cx.entity();
-        let cards = self.targets.iter().map(|&class| {
-            let view = view.clone();
-            choice_card(
-                SharedString::from(format!("class-target-{}", class.as_str())),
-                class_label(locale, class).to_owned().into(),
-                None,
-                self.target == Some(class),
-                false,
+        let cards = self
+            .targets
+            .iter()
+            .map(|&class| {
+                let view = view.clone();
+                choice_card(
+                    SharedString::from(format!("class-target-{}", class.as_str())),
+                    class_label(locale, class).to_owned().into(),
+                    Some(class_description(locale, class).into()),
+                    self.target == Some(class),
+                    false,
+                    colors,
+                    move |_, _, cx| {
+                        view.update(cx, |this, cx| {
+                            this.target = Some(class);
+                            cx.notify();
+                        })
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut body = v_flex().gap_4().child(note(
+            fill(
+                tr(locale, "class.intro"),
+                &[
+                    ("objects", self.request.selection_count.to_string()),
+                    ("folders", self.request.folder_count.to_string()),
+                ],
+            ),
+            colors,
+        ));
+        if self.targets.is_empty() {
+            let key = if !self.request.capabilities.change_class {
+                "class.noTargets"
+            } else if self.request.capabilities.max_change_class_bytes.is_none() {
+                "class.limitUnavailable"
+            } else {
+                "class.noTargets"
+            };
+            body = body.child(warning(tr(locale, key).to_owned(), colors));
+        } else {
+            if let Some(limit) = self.request.capabilities.max_change_class_bytes {
+                body = body.child(note(
+                    fill(
+                        tr(locale, "class.descLimit"),
+                        &[("limit", format_bytes(limit))],
+                    ),
+                    colors,
+                ));
+            }
+            body = body.child(section(
+                tr(locale, "class.target").into(),
+                v_flex().gap_2().children(cards),
                 colors,
-                move |_, _, cx| {
-                    view.update(cx, |this, cx| {
-                        this.target = Some(class);
-                        cx.notify();
-                    })
-                },
-            )
-        });
-        v_flex()
-            .gap_4()
-            .child(note(
-                fill(
-                    tr(locale, "class.intro"),
-                    &[
-                        ("objects", self.request.selection_count.to_string()),
-                        ("folders", self.request.folder_count.to_string()),
-                    ],
-                ),
-                colors,
-            ))
-            .children(cards)
-            .child(action_row(
-                locale,
-                "class",
-                "class.preflight",
-                self.target.is_some(),
-                false,
-                Vec::new(),
-                {
-                    let view = view.clone();
-                    move |_, window, cx| {
-                        view.update(cx, |this, cx| this.cancel(cx));
-                        window.close_dialog(cx);
-                    }
-                },
+            ));
+        }
+        body.child(action_row(
+            locale,
+            "class",
+            "class.preflight",
+            self.target.is_some(),
+            false,
+            Vec::new(),
+            {
+                let view = view.clone();
                 move |_, window, cx| {
-                    if view.update(cx, |this, cx| this.submit(cx)) {
-                        window.close_dialog(cx);
-                    }
-                },
-            ))
+                    view.update(cx, |this, cx| this.cancel(cx));
+                    window.close_dialog(cx);
+                }
+            },
+            move |_, window, cx| {
+                if view.update(cx, |this, cx| this.submit(cx)) {
+                    window.close_dialog(cx);
+                }
+            },
+        ))
+    }
+}
+
+fn class_description(locale: Locale, class: StorageClass) -> &'static str {
+    match class {
+        StorageClass::Standard => tr(locale, "class.descStandard"),
+        StorageClass::Ia => tr(locale, "class.descIa"),
+        StorageClass::Archive => tr(locale, "class.descArchive"),
+        StorageClass::ColdArchive => tr(locale, "class.descCold"),
+        StorageClass::DeepColdArchive => tr(locale, "class.descDeepCold"),
     }
 }
 
