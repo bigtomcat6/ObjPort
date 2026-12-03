@@ -168,9 +168,10 @@ impl DemoRequest {
         }
     }
 
-    /// Parse `en-light`, `zh-light`, `dark`, `empty` and the convenience
-    /// aliases (`en`, `zh`, `zh-dark`, `zh-empty`). Spaces and underscores are
-    /// accepted because shell scripts often pass human labels.
+    /// Parse `en-light`, `zh-light`, `dark`, `empty`, `first-run` and the
+    /// convenience aliases (`en`, `zh`, `zh-dark`, `zh-empty`, `onboarding`,
+    /// `zero-connection`). Spaces and underscores are accepted because shell
+    /// scripts often pass human labels.
     pub fn parse(value: &str) -> Result<Self, DemoError> {
         let normalized = value.trim().to_ascii_lowercase().replace([' ', '_'], "-");
         let mut request = match normalized.as_str() {
@@ -187,6 +188,10 @@ impl DemoRequest {
                 let mut request = Self::from_scenario(DemoScenario::Empty);
                 request.locale = DemoLocale::Zh;
                 request
+            }
+            "first-run" | "firstrun" | "first-launch" | "onboarding" | "zero-connection"
+            | "no-connection" | "no-connections" | "fresh" => {
+                Self::from_scenario(DemoScenario::FirstRun)
             }
             _ => return Err(DemoError::Scenario(value.to_owned())),
         };
@@ -226,7 +231,7 @@ fn truthy(value: &str) -> bool {
 
 #[derive(Debug, thiserror::Error)]
 pub enum DemoError {
-    #[error("unknown demo scenario: {0} (expected en-light, zh-light, dark or empty)")]
+    #[error("unknown demo scenario: {0} (expected en-light, zh-light, dark, empty or first-run)")]
     Scenario(String),
     #[error("unknown demo view: {0} (expected main, breadcrumb, upload or connection)")]
     View(String),
@@ -261,15 +266,22 @@ impl DemoWorld {
     pub fn new(request: DemoRequest) -> Result<Self, DemoError> {
         let catalog = data::build_catalog(&request);
         let selection = &catalog.browse;
-        let settings = data::fixture_settings(request.locale, &selection.prefix, &selection.bucket);
-        let connections = data::fixture_connections(request.locale);
+        let settings = data::fixture_settings(&request, &selection.prefix, &selection.bucket);
+        let connections = data::fixture_connections(&request);
+        // The many-object fixture is a bucket inside a populated workspace; it
+        // must not leak into the genuine zero-connection state.
+        let many_objects = request.many_objects && !request.scenario.is_first_run();
         let store = Arc::new(DemoStore::new(
             catalog.clone(),
             request.page_size,
             request.locale,
-            request.many_objects,
+            many_objects,
         ));
-        let credentials = Arc::new(DemoCredentialStore::new());
+        let credentials = Arc::new(if request.scenario.is_first_run() {
+            DemoCredentialStore::empty()
+        } else {
+            DemoCredentialStore::new()
+        });
         let settings_path = demo_settings_path(&request);
         Ok(Self {
             request,
@@ -347,9 +359,10 @@ impl DemoWorld {
             .map(|storage| storage as Arc<dyn Storage>)
     }
 
-    pub fn default_discovery(&self) -> Arc<dyn Discovery> {
+    /// The personal fixture account, when this scenario has one. The
+    /// zero-connection scenario deliberately returns `None`.
+    pub fn default_discovery(&self) -> Option<Arc<dyn Discovery>> {
         self.discovery(PERSONAL_ACCOUNT)
-            .expect("the personal demo account always exists")
     }
 
     pub fn default_browse(&self, bucket: &str) -> Option<Arc<dyn BrowseStorage>> {

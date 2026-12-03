@@ -4109,7 +4109,7 @@ dependencies = [
 [[package]]
 name = "oss-native-sdk"
 version = "0.1.0"
-source = "git+https://github.com/bigtomcat6/alibabacloud-oss.git?rev=da79e2bf693603c0e1f931143cbdb1be0aa68621#da79e2bf693603c0e1f931143cbdb1be0aa68621"
+source = "git+https://github.com/bigtomcat6/alibabacloud-oss.git?rev=2be39c38d783932fc098c5d57ea85f5984c5c3c3#2be39c38d783932fc098c5d57ea85f5984c5c3c3"
 dependencies = [
  "bytes",
  "futures-core",

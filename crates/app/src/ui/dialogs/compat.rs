@@ -24,7 +24,10 @@ use gpui_component::{
 };
 
 use crate::i18n::{tr, Locale};
-use crate::ui::dialogs::common::{choice_card, framed_dialog_body, DialogColors};
+use crate::ui::dialogs::common::{
+    button_text, choice_card, choice_card_with_value, framed_dialog_body, DialogColors,
+};
+use crate::ui::dialogs::state::{fill, upload_class_card, upload_class_for_row_id};
 
 /// One field-level validation message supplied by the shell.
 pub struct DialogFieldIssue {
@@ -220,7 +223,7 @@ pub fn connection_dialog(
     body = body.child(
         div().flex().items_center().justify_between().gap_3().child(
             Button::new("connection-test")
-                .label(test_label)
+                .child(button_text(test_label))
                 .disabled(state.testing)
                 .on_click({
                     let callback = on_event.clone();
@@ -237,7 +240,7 @@ pub fn connection_dialog(
         .pt_2()
         .child(
             Button::new("connection-cancel")
-                .label(tr(locale, "dialog.cancel"))
+                .child(button_text(tr(locale, "dialog.cancel")))
                 .on_click({
                     let callback = on_event.clone();
                     move |_, _, _| callback(ConnectionDialogEvent::Cancel)
@@ -245,7 +248,7 @@ pub fn connection_dialog(
         )
         .child(
             Button::new("connection-save")
-                .label(tr(locale, "connection.save"))
+                .child(button_text(tr(locale, "connection.save")))
                 .primary()
                 .disabled(!state.save_enabled)
                 .on_click({
@@ -347,7 +350,7 @@ pub fn upload_dialog(
                 })
                 .child(
                     Button::new(SharedString::from(format!("upload-remove-{}", group.id)))
-                        .label(tr(locale, "dialog.remove"))
+                        .child(button_text(tr(locale, "dialog.remove")))
                         .on_click({
                             let callback = on_event.clone();
                             move |_, _, _| callback(UploadDialogEvent::RemoveGroup(id.clone()))
@@ -372,7 +375,7 @@ pub fn upload_dialog(
             .gap_2()
             .child(
                 Button::new("upload-add-files")
-                    .label(tr(locale, "upload.addFiles"))
+                    .child(button_text(tr(locale, "upload.addFiles")))
                     .on_click({
                         let callback = on_event.clone();
                         move |_, _, _| callback(UploadDialogEvent::AddFiles)
@@ -380,7 +383,7 @@ pub fn upload_dialog(
             )
             .child(
                 Button::new("upload-add-folder")
-                    .label(tr(locale, "upload.addFolder"))
+                    .child(button_text(tr(locale, "upload.addFolder")))
                     .on_click({
                         let callback = on_event.clone();
                         move |_, _, _| callback(UploadDialogEvent::AddFolder)
@@ -406,17 +409,30 @@ pub fn upload_dialog(
         .iter()
         .map(|row| {
             let id = row.id.clone();
-            choice_card(
+            // The five well-known class ids use the same plain-language copy
+            // and indicative reference price as the production dialog, so a
+            // caller that still passes the old adapter wording cannot leak it
+            // through this render path.
+            let (description, price) = if let Some(class) = upload_class_for_row_id(&row.id) {
+                let card = upload_class_card(class);
+                (
+                    tr(locale, card.description_key).to_owned(),
+                    card.price_cny_per_gb_month.map(|price| {
+                        fill(
+                            tr(locale, "upload.classPrice"),
+                            &[("price", price.to_owned())],
+                        )
+                    }),
+                )
+            } else {
+                let price = (!row.price.is_empty()).then(|| row.price.clone());
+                (row.description.clone(), price)
+            };
+            choice_card_with_value(
                 SharedString::from(format!("upload-class-{}", row.id)),
                 row.name.clone().into(),
-                Some(
-                    if row.price.is_empty() {
-                        row.description.clone()
-                    } else {
-                        format!("{} — {}", row.description, row.price)
-                    }
-                    .into(),
-                ),
+                Some(description.into()),
+                price.map(Into::into),
                 row.selected,
                 false,
                 colors,
@@ -436,7 +452,13 @@ pub fn upload_dialog(
                     .font_semibold()
                     .child(tr(locale, "upload.storageClass")),
             )
-            .children(classes),
+            .children(classes)
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(colors.muted)
+                    .child(tr(locale, "upload.classPriceCaveat")),
+            ),
     );
 
     if state.show_write_modes {
@@ -514,7 +536,7 @@ pub fn upload_dialog(
         .pt_2()
         .child(
             Button::new("upload-cancel")
-                .label(tr(locale, "dialog.cancel"))
+                .child(button_text(tr(locale, "dialog.cancel")))
                 .on_click({
                     let callback = on_event.clone();
                     move |_, _, _| callback(UploadDialogEvent::Cancel)
@@ -522,7 +544,7 @@ pub fn upload_dialog(
         )
         .child(
             Button::new("upload-start")
-                .label(state.primary_label.clone())
+                .child(button_text(state.primary_label.clone()))
                 .primary()
                 .disabled(!state.primary_enabled)
                 .on_click({

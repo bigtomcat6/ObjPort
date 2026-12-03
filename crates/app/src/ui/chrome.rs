@@ -5,11 +5,14 @@ use gpui::{
     deferred, div, prelude::*, px, ClickEvent, Div, InteractiveElement, SharedString, Window,
 };
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, StyledExt};
 
-use crate::browser_state::{Crumb, TreeNodeId, TreeRow, TreeRowKind};
-use crate::estimate::format_bytes;
+use crate::browser_state::{
+    ConnectionId, Crumb, DiscoveryStatus, TreeNodeId, TreeRow, TreeRowKind,
+};
 use crate::ui::shell::ObjPortApp;
+use crate::ui::strings::bytes;
 use crate::ui::theme::{
     hairline, ShellColors, PANEL_HEADER_HEIGHT, RADIUS, RADIUS_SMALL, STATUS_HEIGHT, TAB_HEIGHT,
     TOOLBAR_HEIGHT,
@@ -40,7 +43,7 @@ impl ObjPortApp {
         let can_upload = has_provider;
         let can_download = has_provider && self.browser.selection_count() > 0;
         let can_fragments = has_provider;
-        let can_new_bucket = has_connection;
+        let can_add_bucket = has_connection;
         let reason = self.toolbar_reason(cx);
 
         v_flex()
@@ -90,19 +93,17 @@ impl ObjPortApp {
                     )
                     .child(
                         toolbar_button(
-                            "tb-new-bucket",
+                            "tb-add-bucket",
                             "icons/plus.svg",
-                            tr(locale, "toolbar.newBucket").into(),
+                            tr(locale, "toolbar.addBucket").into(),
                             None,
-                            can_new_bucket,
+                            can_add_bucket,
                             colors,
                         )
                         .on_click(cx.listener(
                             move |this: &mut ObjPortApp, _: &ClickEvent, window, cx| {
-                                if can_new_bucket {
+                                if can_add_bucket {
                                     this.open_manual_bucket_dialog(window, cx);
-                                } else {
-                                    this.open_connection_dialog(window, cx, None);
                                 }
                             },
                         )),
@@ -563,8 +564,18 @@ impl ObjPortApp {
                     .size(px(16.0))
                     .text_color(icon_color),
             )
-            .child(truncating(row.label.clone()))
-            .child(div().flex_1())
+            .child(truncating(row.label.clone()).flex_1())
+            .tooltip({
+                let name = row.label.clone();
+                let error = error.clone();
+                move |window, cx| {
+                    let text = match &error {
+                        Some(error) => format!("{name}\n{error}"),
+                        None => name.clone(),
+                    };
+                    Tooltip::new(text).max_w(px(420.0)).build(window, cx)
+                }
+            })
             .when(loading, |this| {
                 this.child(
                     gpui::svg()
@@ -576,35 +587,45 @@ impl ObjPortApp {
             })
             .when_some(sub.filter(|value| !value.is_empty()), |this, sub| {
                 this.child(
-                    div()
-                        .flex_none()
+                    truncating(sub)
+                        .max_w(px(72.0))
                         .text_size(px(11.0))
                         .text_color(if selected {
                             colors.selection_text
                         } else {
                             sub_color
-                        })
-                        .child(sub),
+                        }),
                 )
-            })
+            });
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .child(base.context_menu(move |menu, window, cx| {
+                tree_menu(menu, window, cx, menu_weak.clone(), &row, locale, colors)
+            }))
             .when_some(error, |this, error| {
                 this.child(
                     div()
-                        .flex_none()
+                        .w_full()
+                        .min_w_0()
+                        .pl(px(indent + 40.0))
+                        .pr(px(10.0))
+                        .pb(px(3.0))
                         .text_size(px(11.0))
                         .text_color(colors.error)
                         .child(error),
                 )
-            });
-
-        base.context_menu(move |menu, window, cx| {
-            tree_menu(menu, window, cx, menu_weak.clone(), &row, locale, colors)
-        })
+            })
     }
 
     fn tree_sub(&self, row: &TreeRow) -> Option<String> {
         match &row.id {
             TreeNodeId::Connection(connection) => {
+                let status = self.browser.discovery_status(connection);
+                if let Some(DiscoveryStatus::Denied(_) | DiscoveryStatus::Failed(_)) = status {
+                    return None; // The error uses a separate line; leave all title space to the name.
+                }
                 let saved = self
                     .connections
                     .connections()
@@ -612,7 +633,15 @@ impl ObjPortApp {
                     .find(|saved| saved.id.as_str() == connection.as_str());
                 saved
                     .map(|saved| saved.provider.label().to_owned())
-                    .or_else(|| row.sub.clone())
+                    .or_else(|| {
+                        let key = match status? {
+                            DiscoveryStatus::NotStarted => "tree.notDiscovered",
+                            DiscoveryStatus::Loading => "tree.loadingBuckets",
+                            DiscoveryStatus::Loaded => "tree.bucketsLoaded",
+                            DiscoveryStatus::Denied(_) | DiscoveryStatus::Failed(_) => return None,
+                        };
+                        Some(tr(self.locale, key).to_owned())
+                    })
             }
             TreeNodeId::Bucket(bucket) => Some(bucket.region().to_owned()),
             TreeNodeId::Folder(_) => None,
@@ -1054,6 +1083,7 @@ fn tree_menu(
     let mut menu = menu.min_w(px(190.0));
     match &row.id {
         TreeNodeId::Connection(_) => {
+            let add_bucket = manual_bucket_target(&row.id);
             menu = menu
                 .item(
                     PopupMenuItem::new(tr(locale, "menu.refreshBuckets")).on_click({
@@ -1065,6 +1095,19 @@ fn tree_menu(
                         }
                     }),
                 )
+                .item(PopupMenuItem::new(tr(locale, "menu.addBucket")).on_click({
+                    let weak = weak.clone();
+                    move |_, window, cx| {
+                        let Some(connection) = add_bucket.clone() else {
+                            return;
+                        };
+                        if let Some(this) = weak.upgrade() {
+                            this.update(cx, |this, cx| {
+                                this.open_manual_bucket_dialog_for(connection, window, cx);
+                            });
+                        }
+                    }
+                }))
                 .item(
                     PopupMenuItem::new(tr(locale, "menu.newConnection")).on_click({
                         let weak = weak.clone();
@@ -1166,6 +1209,17 @@ fn tree_menu(
     menu
 }
 
+/// The exact connection a row's Add Bucket action targets. Only a connection
+/// row has one; bucket and folder rows never borrow the active bucket or the
+/// first saved profile. This stays available whatever the discovery status,
+/// including a denied or failed ListBuckets.
+fn manual_bucket_target(node: &TreeNodeId) -> Option<ConnectionId> {
+    match node {
+        TreeNodeId::Connection(connection) => Some(connection.clone()),
+        TreeNodeId::Bucket(_) | TreeNodeId::Folder(_) => None,
+    }
+}
+
 fn node_key(id: &TreeNodeId) -> String {
     match id {
         TreeNodeId::Connection(connection) => format!("conn:{}", connection.as_str()),
@@ -1173,11 +1227,49 @@ fn node_key(id: &TreeNodeId) -> String {
         TreeNodeId::Folder(folder) => format!("folder:{}", folder.prefix()),
     }
 }
-
-fn format_speed(bytes: u64) -> String {
-    if bytes == 0 {
+fn format_speed(bytes_per_second: u64) -> String {
+    if bytes_per_second == 0 {
         "—".to_owned()
     } else {
-        format!("{}/s", format_bytes(bytes))
+        format!("{}/s", bytes(bytes_per_second))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_state::{BucketId, FolderId};
+
+    #[test]
+    fn transfer_speed_uses_iec_thresholds_and_suffixes() {
+        assert_eq!(format_speed(0), "—");
+        assert_eq!(format_speed(1000), "1000 B/s");
+        assert_eq!(format_speed(1024), "1.0 KiB/s");
+        assert_eq!(format_speed(1024 * 1024), "1.0 MiB/s");
+    }
+
+    #[test]
+    fn connection_rows_target_their_own_connection_for_manual_bucket_add() {
+        let first = ConnectionId::new("account-a");
+        let second = ConnectionId::new("account-b");
+        assert_eq!(
+            manual_bucket_target(&TreeNodeId::Connection(second.clone())),
+            Some(second),
+            "the row's own connection is passed, not the active/first profile"
+        );
+        assert_eq!(
+            manual_bucket_target(&TreeNodeId::Connection(first.clone())),
+            Some(first.clone())
+        );
+        let bucket = BucketId::new(first.clone(), "photo-archive", "cn-hangzhou");
+        assert_eq!(
+            manual_bucket_target(&TreeNodeId::Bucket(bucket.clone())),
+            None
+        );
+        assert_eq!(
+            manual_bucket_target(&TreeNodeId::Folder(FolderId::root(bucket))),
+            None,
+            "a bucket/folder row never inherits a connection"
+        );
     }
 }

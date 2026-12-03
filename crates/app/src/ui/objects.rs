@@ -9,12 +9,14 @@ use gpui::{
 };
 use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 
-use crate::browser_state::{ObjectRow, RowId};
+use crate::browser_state::{FolderId, InspectorRestoreState, ObjectRow, RowId};
 use crate::ui::shell::ObjPortApp;
 use crate::ui::theme::{
-    hairline, ShellColors, PANEL_HEADER_HEIGHT, RADIUS, RADIUS_SMALL, ROW_HEIGHT,
+    hairline, ShellColors, OBJECT_CLASS_COLUMN, OBJECT_MODIFIED_COLUMN, OBJECT_SIZE_COLUMN,
+    PANEL_HEADER_HEIGHT, RADIUS, RADIUS_SMALL, ROW_HEIGHT,
 };
 use crate::ui::widgets::{action_button, dash, pill, truncating};
 use crate::{tr, Locale};
@@ -86,12 +88,8 @@ impl ObjPortApp {
         let filter = self.filter_input.clone();
         let weak = cx.entity().downgrade();
         let selected = self.browser.selection_count();
-        let selection_can_restore = rows.iter().any(|row| {
-            row.selected
-                && (row.folder.is_some()
-                    || (row.storage_class.is_some_and(is_archive_class)
-                        && !matches!(row.restore, Some(CoreRestore::Ready { .. }))))
-        });
+        let now = crate::ui::strings::unix_now();
+        let selection_can_restore = selection_has_restorable_row(&rows, now);
         let has_provider = active_folder
             .as_ref()
             .and_then(|folder| self.browse_for(folder.bucket()))
@@ -100,7 +98,7 @@ impl ObjPortApp {
         let can_delete = has_provider && selected > 0;
         let can_restore = has_provider && selection_can_restore;
         let can_change = has_provider && selected > 0;
-        let can_copy = selected > 0;
+        let can_copy = active_folder.is_some();
         let count = rows.len();
         let has_more = active_folder
             .as_ref()
@@ -188,15 +186,16 @@ impl ObjPortApp {
                         action_button(
                             "objects-copy",
                             "icons/link.svg",
-                            tr(locale, "objects.copyLink"),
+                            tr(locale, "objects.copyPath"),
                             can_copy,
                             colors,
                         )
                         .on_click(cx.listener(
                             |this: &mut ObjPortApp, _: &ClickEvent, _, cx| {
-                                if let Some(folder) = this.browser.active_folder().cloned() {
-                                    let path = folder.to_string();
-                                    this.copy_text(cx, path);
+                                if let Some(folder) = this.browser.active_folder() {
+                                    let paths =
+                                        copy_paths(folder, this.browser.selected_rows().iter());
+                                    this.copy_text(cx, paths);
                                     cx.notify();
                                 }
                             },
@@ -250,7 +249,7 @@ impl ObjPortApp {
                     .when(active_folder.is_none(), |this| {
                         this.child(self.render_center_empty(
                             tr(locale, "objects.noTab").to_owned(),
-                            tr(locale, "objects.emptyHint").to_owned(),
+                            Some(tr(locale, "objects.emptyHint").to_owned()),
                             colors,
                             cx,
                             false,
@@ -263,22 +262,23 @@ impl ObjPortApp {
                             cx,
                         ))
                     })
-                    .when(active_folder.is_some() && loading && count == 0, |this| {
-                        this.child(self.render_center_loading(colors))
-                    })
-                    .when(active_folder.is_some() && !loading && count == 0, |this| {
-                        this.child(self.render_center_empty(
-                            if self.browser.filter().is_empty() {
-                                tr(locale, "objects.empty").to_owned()
-                            } else {
-                                tr(locale, "objects.emptyFiltered").to_owned()
-                            },
-                            tr(locale, "objects.emptyFilterHint").to_owned(),
-                            colors,
-                            cx,
-                            has_more,
-                        ))
-                    })
+                    .when(
+                        tab_error.is_none() && active_folder.is_some() && loading && count == 0,
+                        |this| this.child(self.render_center_loading(colors)),
+                    )
+                    .when(
+                        tab_error.is_none() && active_folder.is_some() && !loading && count == 0,
+                        |this| {
+                            let (title, hint) = empty_folder_text(locale, self.browser.filter());
+                            this.child(self.render_center_empty(
+                                title.to_owned(),
+                                hint.map(str::to_owned),
+                                colors,
+                                cx,
+                                has_more,
+                            ))
+                        },
+                    )
                     .when(count > 0, |this| {
                         this.child(
                             v_flex()
@@ -311,6 +311,7 @@ impl ObjPortApp {
                                     })
                                     .flex_1()
                                     .min_h_0()
+                                    .w_full()
                                     .on_drop::<ExternalPaths>(cx.listener(
                                         |this: &mut ObjPortApp,
                                          paths: &ExternalPaths,
@@ -360,51 +361,41 @@ impl ObjPortApp {
 
     fn render_object_header(&self, colors: ShellColors) -> impl IntoElement {
         let locale = self.locale;
-        h_flex()
+        object_row_layout()
             .h(px(30.0))
-            .px(px(12.0))
-            .gap(px(12.0))
-            .items_center()
             .bg(colors.head)
             .border_b(hairline())
             .border_color(colors.border)
             .text_size(px(12.0))
             .font_weight(gpui::FontWeight::SEMIBOLD)
             .text_color(colors.muted)
+            .child(object_name_cell(
+                div().flex_none().size(px(16.0)),
+                tr(locale, "objects.name"),
+            ))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(200.0))
-                    .child(tr(locale, "objects.name")),
-            )
-            .child(
-                div()
-                    .w(px(84.0))
-                    .flex_none()
+                object_column(OBJECT_SIZE_COLUMN)
+                    .truncate()
                     .child(tr(locale, "objects.size")),
             )
             .child(
-                div()
-                    .w(px(150.0))
-                    .flex_none()
+                object_column(OBJECT_CLASS_COLUMN)
+                    .truncate()
                     .child(tr(locale, "objects.class")),
             )
             .child(
-                div()
-                    .w(px(140.0))
-                    .flex_none()
+                object_column(OBJECT_MODIFIED_COLUMN)
+                    .truncate()
                     .child(tr(locale, "objects.modified")),
             )
     }
 
-    fn render_center_with_action(
+    fn render_center_message(
         &mut self,
         message: String,
-        hint: String,
-        action: Option<(&'static str, gpui::AnyElement)>,
+        hint: Option<String>,
         colors: ShellColors,
     ) -> Div {
-        let _ = action;
         div()
             .absolute()
             .inset_0()
@@ -425,19 +416,21 @@ impl ObjPortApp {
                             .text_color(colors.strong)
                             .child(message),
                     )
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(colors.muted)
-                            .child(hint),
-                    ),
+                    .when_some(hint, |this, hint| {
+                        this.child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(colors.muted)
+                                .child(hint),
+                        )
+                    }),
             )
     }
 
     fn render_center_empty(
         &mut self,
         message: String,
-        hint: String,
+        hint: Option<String>,
         colors: ShellColors,
         cx: &mut gpui::Context<Self>,
         has_more: bool,
@@ -447,7 +440,7 @@ impl ObjPortApp {
             .tree_rows()
             .iter()
             .any(|row| matches!(row.id, crate::browser_state::TreeNodeId::Connection(_)));
-        let mut view = self.render_center_with_action(message, hint, None, colors);
+        let mut view = self.render_center_message(message, hint, colors);
         if has_more {
             view = view.child(
                 div()
@@ -496,10 +489,9 @@ impl ObjPortApp {
         colors: ShellColors,
         cx: &mut gpui::Context<Self>,
     ) -> Div {
-        self.render_center_with_action(
+        self.render_center_message(
             tr(self.locale, "objects.error").to_owned(),
-            error,
-            None,
+            Some(error),
             colors,
         )
         .child(
@@ -846,6 +838,53 @@ impl ObjPortApp {
     }
 }
 
+fn object_row_layout() -> Div {
+    h_flex().w_full().min_w_0().px(px(12.0)).gap(px(12.0))
+}
+
+fn object_name_cell(icon: impl IntoElement, name: impl Into<SharedString>) -> Div {
+    h_flex()
+        .flex_1()
+        .min_w(px(48.0))
+        .gap(px(8.0))
+        .child(icon)
+        .child(truncating(name).flex_1())
+}
+
+fn object_column(width: f32) -> Div {
+    div().w(px(width)).min_w_0().flex_shrink().overflow_hidden()
+}
+
+fn empty_folder_text(locale: Locale, filter: &str) -> (&'static str, Option<&'static str>) {
+    if filter.is_empty() {
+        (tr(locale, "objects.empty"), None)
+    } else {
+        (
+            tr(locale, "objects.emptyFiltered"),
+            Some(tr(locale, "objects.emptyFilterHint")),
+        )
+    }
+}
+
+pub(super) fn copy_reference(bucket: &str, key: &str) -> String {
+    // Keep the OSS key verbatim, including a leading slash if present.
+    crate::ui::strings::object_reference(bucket, "") + key
+}
+
+fn copy_paths<'a>(folder: &FolderId, selection: impl Iterator<Item = &'a RowId>) -> String {
+    let bucket = folder.bucket().name();
+    let paths = selection
+        .map(|row| match row {
+            RowId::Object(key) | RowId::Folder(key) => copy_reference(bucket, key),
+        })
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        copy_reference(bucket, folder.prefix())
+    } else {
+        paths.join("\n")
+    }
+}
+
 fn render_object_row(
     row: &ObjectRow,
     index: usize,
@@ -859,7 +898,7 @@ fn render_object_row(
     let name = row.name.clone();
     let size = row
         .size
-        .map(crate::estimate::format_bytes)
+        .map(crate::ui::strings::bytes)
         .unwrap_or_else(|| "—".to_owned());
     let modified = row.last_modified.clone().unwrap_or_else(|| "—".to_owned());
     let class = row.storage_class;
@@ -879,16 +918,15 @@ fn render_object_row(
     };
     let file = row.object_key.is_some();
 
-    let binding = div()
+    object_row_layout()
         .id(gpui::SharedString::from(format!(
             "object-row:{}:{index}",
-            row.id.label()
+            row.id
+                .as_object_key()
+                .or_else(|| row.id.as_folder_prefix())
+                .unwrap_or_default(),
         )))
-        .flex()
-        .items_center()
-        .gap(px(12.0))
         .h(px(ROW_HEIGHT))
-        .px(px(12.0))
         .border_b(hairline())
         .border_color(colors.row_border)
         .bg(selected_bg)
@@ -912,47 +950,37 @@ fn render_object_row(
         .context_menu(move |menu, _window, _cx| {
             object_menu(menu, menu_weak.clone(), &row_for_menu, locale, colors)
         })
-        .child(
-            h_flex()
-                .flex_1()
-                .min_w(px(200.0))
-                .gap(px(8.0))
-                .min_w_0()
-                .child(
-                    gpui::svg()
-                        .path(if row.folder.is_some() {
-                            "icons/folder.svg"
-                        } else {
-                            "icons/file.svg"
-                        })
-                        .flex_none()
-                        .size(px(16.0))
-                        .text_color(if row.folder.is_some() {
-                            colors.folder_stroke
-                        } else {
-                            colors.muted
-                        }),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .when(row.folder.is_some(), |this| this.child(format!("{name}/")))
-                        .when(row.folder.is_none(), |this| this.child(name.clone())),
-                ),
-        )
-        .child(
-            div()
-                .w(px(84.0))
+        .child(object_name_cell(
+            gpui::svg()
+                .path(if row.folder.is_some() {
+                    "icons/folder.svg"
+                } else {
+                    "icons/file.svg"
+                })
                 .flex_none()
+                .size(px(16.0))
+                .text_color(if row.folder.is_some() {
+                    colors.folder_stroke
+                } else {
+                    colors.muted
+                }),
+            if row.folder.is_some() {
+                format!("{name}/")
+            } else {
+                name
+            },
+        ))
+        .child(
+            object_column(OBJECT_SIZE_COLUMN)
+                .truncate()
                 .text_color(colors.muted)
                 .text_size(px(12.0))
                 .child(size),
         )
         .child(
-            v_flex()
-                .w(px(150.0))
-                .flex_none()
+            object_column(OBJECT_CLASS_COLUMN)
+                .flex()
+                .flex_col()
                 .gap(px(1.0))
                 .items_start()
                 .when_some(class, |this, class| {
@@ -968,14 +996,12 @@ fn render_object_row(
                 }),
         )
         .child(
-            div()
-                .w(px(140.0))
-                .flex_none()
+            object_column(OBJECT_MODIFIED_COLUMN)
+                .truncate()
                 .text_color(colors.muted)
                 .text_size(px(12.0))
                 .child(modified),
-        );
-    binding
+        )
 }
 
 fn class_pill(
@@ -1005,19 +1031,67 @@ fn class_pill(
 }
 
 fn restore_note(restore: CoreRestore, locale: Locale, colors: ShellColors) -> impl IntoElement {
-    let (text, color) = match restore {
-        CoreRestore::Pending => (tr(locale, "restore.inProgress").to_owned(), colors.warn),
-        CoreRestore::Ready { expiry } => (
-            format!("{} · {expiry}", tr(locale, "restore.restored")),
-            colors.ok,
-        ),
-        CoreRestore::Unrestored => (tr(locale, "restore.unrestored").to_owned(), colors.muted),
+    let effective = match &restore {
+        CoreRestore::Pending => InspectorRestoreState::InProgress,
+        CoreRestore::Ready { expiry } => InspectorRestoreState::Restored {
+            expiry: expiry.clone(),
+        },
+        CoreRestore::Unrestored => InspectorRestoreState::Unrestored,
     };
-    div()
+    let effective =
+        super::inspector::effective_restore_state(effective, crate::ui::strings::unix_now());
+    let (text, tooltip, color) = match effective {
+        InspectorRestoreState::InProgress => (
+            tr(locale, "restore.inProgress").to_owned(),
+            None,
+            colors.warn,
+        ),
+        InspectorRestoreState::Restored { expiry } => {
+            let restored = tr(locale, "restore.restored");
+            if let Some((date, remaining)) = super::inspector::restore_expiry_parts(&expiry, locale)
+            {
+                let short_date = date.get(5..).unwrap_or(&date);
+                (
+                    format!("{short_date} · {remaining}"),
+                    Some(format!("{restored} · {date} · {remaining}")),
+                    colors.ok,
+                )
+            } else {
+                (restored.to_owned(), Some(expiry), colors.ok)
+            }
+        }
+        // The provider last reported a temporary copy, but its parsed expiry
+        // has passed: this is the same effective state as "not restored", so
+        // no active Restored badge. Keep the lapsed expiry in the tooltip.
+        InspectorRestoreState::Unrestored => {
+            let expired = match &restore {
+                CoreRestore::Ready { expiry } => Some(
+                    super::inspector::restore_expiry_parts(expiry, locale)
+                        .map(|(date, remaining)| format!("{date} · {remaining}"))
+                        .unwrap_or_else(|| expiry.clone()),
+                ),
+                _ => None,
+            };
+            (
+                tr(locale, "restore.unrestored").to_owned(),
+                expired,
+                colors.muted,
+            )
+        }
+        InspectorRestoreState::Standard => (
+            tr(locale, "restore.standard").to_owned(),
+            None,
+            colors.muted,
+        ),
+    };
+    truncating(text)
+        .id("restore-expiry")
+        .max_w_full()
         .text_size(px(10.0))
         .text_color(color)
-        .truncate()
-        .child(text)
+        .when_some(tooltip, |this, tooltip| {
+            this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+        })
 }
 
 fn object_menu(
@@ -1027,14 +1101,15 @@ fn object_menu(
     locale: Locale,
     colors: ShellColors,
 ) -> PopupMenu {
-    let _row_id = row.id.clone();
     let key = row.object_key.as_ref().map(|key| key.as_str().to_owned());
     let folder = row.folder.clone();
+    let bucket_name = row.bucket.name().to_owned();
     let folder_row_id = row.id.clone();
     let file_row_id = row.id.clone();
     let mut menu = menu.min_w(px(190.0));
     if let Some(folder) = folder {
         let target = folder.clone();
+        let copy_path = copy_reference(&bucket_name, folder.prefix());
         menu = menu
             .item(PopupMenuItem::new(tr(locale, "menu.openFolder")).on_click({
                 let weak = weak.clone();
@@ -1058,6 +1133,18 @@ fn object_menu(
                 }
             }))
             .separator()
+            .item(PopupMenuItem::new(tr(locale, "menu.copyPath")).on_click({
+                let weak = weak.clone();
+                move |_, _, cx| {
+                    if let Some(this) = weak.upgrade() {
+                        this.update(cx, |this, cx| {
+                            this.copy_text(cx, copy_path.clone());
+                            cx.notify();
+                        });
+                    }
+                }
+            }))
+            .separator()
             .item(
                 PopupMenuItem::new(tr(locale, "menu.deleteSelection")).on_click({
                     let weak = weak.clone();
@@ -1074,7 +1161,7 @@ fn object_menu(
             );
     } else if let Some(key) = key {
         let download_key = key.clone();
-        let copy_path = key.clone();
+        let copy_path = copy_reference(&bucket_name, &key);
         menu = menu
             .item(PopupMenuItem::new(tr(locale, "menu.download")).on_click({
                 let weak = weak.clone();
@@ -1158,6 +1245,21 @@ fn object_menu(
     menu
 }
 
+/// Whether the current selection has any row the Restore toolbar action may
+/// target. An archive row whose cached `Ready` expiry has passed is included
+/// again; a future or unknown expiry stays blocked exactly as before.
+fn selection_has_restorable_row(rows: &[ObjectRow], now: i64) -> bool {
+    rows.iter().any(|row| {
+        row.selected
+            && (row.folder.is_some()
+                || (row.storage_class.is_some_and(is_archive_class)
+                    && !matches!(
+                        effective_row_restore(row.restore.as_ref(), now),
+                        Some(InspectorRestoreState::Restored { .. })
+                    )))
+    })
+}
+
 fn is_archive_class(class: objport_core::StorageClass) -> bool {
     matches!(
         class,
@@ -1167,9 +1269,159 @@ fn is_archive_class(class: objport_core::StorageClass) -> bool {
     )
 }
 
+/// The row's restore state after applying the same expiry rule as the
+/// inspector. A provider `Ready` copy whose parsed expiry has passed is
+/// effectively `Unrestored`, so the row/gate offers Restore again. An unknown
+/// or malformed expiry stays `Restored` because it cannot prove the copy is
+/// gone.
+fn effective_row_restore(restore: Option<&CoreRestore>, now: i64) -> Option<InspectorRestoreState> {
+    let reported = match restore {
+        Some(CoreRestore::Pending) => InspectorRestoreState::InProgress,
+        Some(CoreRestore::Ready { expiry }) => InspectorRestoreState::Restored {
+            expiry: expiry.clone(),
+        },
+        Some(CoreRestore::Unrestored) | None => InspectorRestoreState::Unrestored,
+    };
+    Some(super::inspector::effective_restore_state(reported, now))
+}
+
 impl ObjPortApp {
     pub(crate) fn select_row_by_id(&mut self, row: &RowId) {
         self.browser
             .select_row(row, crate::browser_state::SelectMode::Replace);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser_state::{BucketId, ConnectionId};
+
+    #[test]
+    fn empty_folder_only_suggests_clearing_an_active_prefix() {
+        for locale in [Locale::En, Locale::Zh] {
+            assert_eq!(
+                empty_folder_text(locale, ""),
+                (tr(locale, "objects.empty"), None)
+            );
+            assert_eq!(
+                empty_folder_text(locale, "unmatched"),
+                (
+                    tr(locale, "objects.emptyFiltered"),
+                    Some(tr(locale, "objects.emptyFilterHint")),
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn copy_path_uses_selected_rows_or_the_current_directory() {
+        let bucket = BucketId::new(ConnectionId::new("demo"), "test-bucket", "oss-cn-hangzhou");
+        let folder = FolderId::new(bucket, "drafts/");
+        assert_eq!(copy_paths(&folder, [].iter()), "oss://test-bucket/drafts/");
+        let selection = [
+            RowId::Object("drafts/a b.txt".into()),
+            RowId::Folder("drafts/b/".into()),
+        ];
+        assert_eq!(
+            copy_paths(&folder, selection.iter()),
+            "oss://test-bucket/drafts/a b.txt\noss://test-bucket/drafts/b/"
+        );
+        assert_eq!(
+            copy_reference("test-bucket", "/leading.txt"),
+            "oss://test-bucket//leading.txt"
+        );
+    }
+
+    #[test]
+    fn expired_cached_restore_rows_are_effectively_unrestored() {
+        let now = 1_797_000_000; // About 2026-12-11 UTC.
+        let expired = CoreRestore::Ready {
+            expiry: "2026-12-09T18:00:00Z".into(),
+        };
+        assert_eq!(
+            effective_row_restore(Some(&expired), now),
+            Some(InspectorRestoreState::Unrestored),
+            "a known past expiry re-enables Restore instead of blocking it"
+        );
+        let active = CoreRestore::Ready {
+            expiry: "2026-12-20T18:00:00Z".into(),
+        };
+        assert!(matches!(
+            effective_row_restore(Some(&active), now),
+            Some(InspectorRestoreState::Restored { .. })
+        ));
+        let unknown = CoreRestore::Ready {
+            expiry: "provider did not send an HTTP-date".into(),
+        };
+        assert!(
+            matches!(
+                effective_row_restore(Some(&unknown), now),
+                Some(InspectorRestoreState::Restored { .. })
+            ),
+            "unknown or malformed expiry keeps the provider state"
+        );
+        assert_eq!(
+            effective_row_restore(Some(&CoreRestore::Pending), now),
+            Some(InspectorRestoreState::InProgress)
+        );
+        assert_eq!(
+            effective_row_restore(None, now),
+            Some(InspectorRestoreState::Unrestored)
+        );
+    }
+
+    fn archive_row(restore: Option<CoreRestore>, selected: bool) -> ObjectRow {
+        ObjectRow {
+            id: RowId::Object("IMG_1.ARW".into()),
+            bucket: BucketId::new(ConnectionId::new("demo"), "photo", "cn-hangzhou"),
+            name: "IMG_1.ARW".into(),
+            object_key: Some(objport_core::ObjectKey::new("IMG_1.ARW").unwrap()),
+            folder: None,
+            size: Some(1),
+            last_modified: None,
+            etag: Some("etag".into()),
+            storage_class: Some(objport_core::StorageClass::Archive),
+            restore,
+            selected,
+        }
+    }
+
+    #[test]
+    fn restore_toolbar_gate_offers_an_expired_cached_copy_again() {
+        let now = 1_797_000_000;
+        let expired = CoreRestore::Ready {
+            expiry: "2026-12-09T18:00:00Z".into(),
+        };
+        let active = CoreRestore::Ready {
+            expiry: "2026-12-20T18:00:00Z".into(),
+        };
+        assert!(selection_has_restorable_row(
+            &[archive_row(Some(expired), true)],
+            now
+        ));
+        assert!(selection_has_restorable_row(
+            &[archive_row(None, true)],
+            now
+        ));
+        assert!(selection_has_restorable_row(
+            &[archive_row(Some(CoreRestore::Unrestored), true)],
+            now
+        ));
+        assert!(
+            !selection_has_restorable_row(&[archive_row(Some(active), true)], now),
+            "an unexpired temporary copy still blocks Restore"
+        );
+        let unknown = CoreRestore::Ready {
+            expiry: "provider did not send an HTTP-date".into(),
+        };
+        assert!(
+            !selection_has_restorable_row(&[archive_row(Some(unknown), true)], now),
+            "unknown expiry keeps the current gate"
+        );
+        assert!(
+            !selection_has_restorable_row(&[archive_row(None, false)], now),
+            "an unselected row cannot enable the toolbar"
+        );
     }
 }

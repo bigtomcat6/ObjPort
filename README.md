@@ -7,9 +7,11 @@ product also defines manual class-changing copy, restore, download, and delete
 actions on an explicit selection.
 
 ObjPort does not create, delete, or configure buckets. It does not change
-bucket versioning, lifecycle rules, ACLs, or other bucket settings, and it does
-not generate signed URLs. The layout-C browser and multi-connection UI are still
-being implemented; this is not a stable release.
+bucket versioning, lifecycle rules, bucket ACLs, or other bucket settings, and
+it does not generate signed URLs. An explicitly confirmed class-changing copy
+reapplies the selected object's own current ACL; that is an object-level
+preservation step, not bucket-ACL administration. The layout-C browser and
+multi-connection UI are still being implemented; this is not a stable release.
 
 ## Status
 
@@ -47,9 +49,14 @@ billing validation.
   wired to the SDK data plane.
 - Multiple native connection profiles and the connection tree.
 - Manual class-changing copy, restore, download, and delete flows, including
-  progress, receipts, and the caveats below. Manual class change currently
-  accepts only an object this app uploaded and verified; other selected objects
-  are skipped.
+  progress, receipts, and the caveats below. Every explicitly confirmed manual
+  class change uses the preserved same-key copy, including an object this app
+  uploaded and verified; a local upload receipt cannot prove its current remote
+  ACL or metadata, so manual class change never uses the engine transition,
+  which remains only for automatic post-verification conversion. Objects whose
+  ACL, metadata, or encryption cannot be reproduced exactly are skipped with a
+  visible reason. The preserved-copy path is exercised by loopback tests only;
+  no live OSS request has been made.
 - Direct-to-class and existing-lifecycle-rule upload modes.
 - The multi-connection local settings format and its versioned reset/fallback
   behavior.
@@ -59,10 +66,11 @@ billing validation.
 - No Bucket control plane: no bucket create/delete, versioning change, lifecycle
   edit, ACL/CORS/logging/tagging change, or other bucket administration.
 - No signed URLs, public share links, or credential-bearing object links.
-- No same-key class change for an object this app did not upload in the current
-  OSS adapter. Such objects are skipped with a visible, non-secret reason and
-  left unchanged; this is a known class-change scope gap, not a claim that all
-  external objects are supported for class change.
+- No class-changing copy for an object whose exact current object ACL, six
+  standard HTTP metadata fields, user metadata, or HEAD-visible encryption
+  cannot be read and replayed exactly. Such objects are skipped with a visible,
+  non-secret reason and left unchanged; this is a known class-change scope gap,
+  not a claim that every unusual object is preservable.
 - No real OSS request, live price, bill, or live Keychain test. Tests use
   synthetic credentials and local loopback servers.
 - No manual macOS GUI smoke test. The window is compile-validated only; behavior
@@ -173,59 +181,94 @@ is verified:
    owner's configuration.
 
 **Automatic versus manual conversion.** Automatic post-verification archiving is
-opt-in and applies only to objects this app uploaded and verified. Manual
-restore, download, and delete may target any selected object that the operation
-supports, including objects not uploaded by this app, but only after explicit
-confirmation. A manual class change is intended to follow the same rule for any
-explicitly confirmed supported object; in the current OSS adapter, however,
-only a verified object this app uploaded is accepted. Other selected objects
-are skipped with a visible reason and left unchanged, because a same-key copy
-cannot prove or atomically preserve their object ACL and custom metadata and a
-`HEAD` ETag does not compare those values. This is a known adapter scope gap,
-not a claim that all external objects work for class change. That restriction
-applies only to class change; restore, download, and delete do not require the
-object to have been uploaded by this app. No manual action widens into an
-unselected object or an automatic retry.
+opt-in and applies only to objects this app uploaded and verified; it uses
+the engine's guarded transition. Manual restore, download, and delete may
+target any selected object that the operation supports, including objects not
+uploaded by this app, but only after explicit confirmation. Every manual class
+change uses the preserved same-key copy, including for a verified app-uploaded
+object: a local receipt cannot prove that the current remote ACL, metadata, or
+encryption still matches what the app wrote. The preflight reads the current
+object ACL (the `GetObjectAcl` request, which a RAM principal can make only
+with `oss:GetObjectAcl`), the six standard HTTP metadata fields (`Content-Type`,
+`Content-Language`, `Content-Encoding`, `Content-Disposition`, `Cache-Control`,
+and `Expires`), user metadata, and HEAD-visible encryption, including confirming
+the absence of encryption when none is indicated. The copy proceeds only when
+all of those values can be reproduced exactly. A denied or unusable ACL read,
+an unknown or missing value, an unknown custom header, or an encryption form
+`CopyObject` cannot replay (for example SM4, or KMS without a key id) is
+skipped before the copy with a visible, non-secret reason; ObjPort never
+assumes the bucket-default ACL. Tags are left to the OSS `Copy` default and no
+tagging operation is added. This is a preservation scope, not a claim that every
+unusual object is supported for class change, and it applies only to class
+change; restore, download, and delete do not require the object to have been
+uploaded by this app. No manual action widens into an unselected object, an
+automatic retry, or a replay of a started job; remaining keys after a started
+manual class change need a fresh inspection, preflight, and confirmation.
 
 **Copy safety.** A class-changing same-key copy is attempted only after a fresh
 `HEAD` of the source returns a usable ETag; that fresh ETag is sent as
-`x-oss-copy-source-if-match` on the `CopyObject` request. A stale or
-stored ETag from an earlier step is not reused. If the object is missing, its
-identity changed, or its size exceeds the conservative
-1,000,000,000-byte same-key limit, the copy is refused and the object remains in
-its current class. ObjPort does not fall back to multipart copy.
+`x-oss-copy-source-if-match` on the `CopyObject` request. A stale or stored
+ETag from an earlier step is not reused. If the object is missing, its
+identity changed, its eligible source storage class no longer matches the
+preflight snapshot (an archive-class source is refused, and any other class
+drift is a conflict), or its size exceeds the conservative 1,000,000,000-byte
+same-key limit, the copy is refused and the object remains in its current
+class. ObjPort does not fall back to multipart copy.
 
 The fresh ETag condition detects a changed source; it is not a destination
 compare-and-swap, so another writer could still replace the same key. ObjPort
 does not claim atomicity. `x-oss-forbid-overwrite` is deliberately not sent on
 this same-key copy because it would reject the copy itself; it remains mandatory
 on multipart completion. After the copy, a `HEAD` must confirm the destination's
-identity, storage class, size, and expected metadata. `CopyObject` does not
-guarantee CRC64; a missing CRC64 is not a pass. For an object this app uploaded,
-success must rest on the expected SHA-256/metadata; the adapter's class-change
-path currently accepts only such an app-verified object and skips others, so
-ObjPort does not locally verify content for an object it did not upload. An
-ambiguous response is not success.
+identity, storage class, size, exact metadata, and preserved encryption. `CopyObject`
+does not guarantee CRC64; a missing CRC64 is not a pass. For an automatic
+post-verification transition, success must rest on the expected
+SHA-256/metadata recorded at upload. For a manual preserved copy, success
+never relies on a local upload receipt, even when the object was uploaded by
+this app; it rests on the post-copy `HEAD` matching identity, target class,
+size, exact metadata, and preserved encryption, with any absence confirmed.
+The post-copy object ACL must be inspected separately, because ACL equality is
+not observable from `HEAD`; an ambiguous response is not success. A started
+job is not replayed on resume or retry; its remaining keys require a fresh
+inspection, preflight, and confirmation.
 
 ## Manual class change, restore, download, and delete
 
 Manual actions apply only to the current explicit selection after confirmation.
 Restore, download, and delete are available for any selected object that the
-operation supports; they are not limited to objects this app uploaded. Class
-change has the additional adapter limitation described below. For an object
-without local upload records, ObjPort shows remote values such as `HEAD` size,
-class, ETag, and CRC64, and does not claim that a local SHA-256 receipt exists.
+operation supports; they are not limited to objects this app uploaded. Every
+manual class change uses the preserved same-key copy described below, including
+for an object this app uploaded and verified; no manual path uses the engine
+transition, and no app upload receipt is required. ObjPort shows remote values
+such as `HEAD` size, class, ETag, and CRC64; an object without local upload
+records has no local SHA-256 receipt, and a receipt that does exist is not used
+to authorize or verify a manual copy.
 
-**Copy / change class.** This is the same-key copy described above. It is a
-same-key replacement by design, so confirmation is required, the size limit
-applies, and a post-copy `HEAD` is required. It does not detach, rename, or
-preserve a version. Objects above the limit are refused and remain in their
-current class. The current OSS adapter also requires a verified object this app
-uploaded and skips other selected objects, including external objects not
-uploaded by this app, with a visible reason, because a same-key copy cannot
-prove or atomically preserve their object ACL and custom metadata; that skip is
-the known scope gap, not a general requirement that manual actions use only
-app-uploaded objects.
+**Copy / change class.** This is the same-key copy described above and is the
+only manual class-change path, including for objects this app uploaded and
+verified. It is a same-key replacement by design, so confirmation is required,
+the size limit applies, and a post-copy `HEAD` is required. It does not detach,
+rename, or preserve a version. Objects above the limit are refused and remain
+in their current class. The adapter reads the current object ACL through
+`GetObjectAcl` (`oss:GetObjectAcl`); a denied, unknown, missing, or unparseable
+ACL is a skip before any write, never a fallback to the bucket-default ACL. It
+also reads the six standard HTTP metadata fields, user metadata, and
+HEAD-visible encryption, including the absence of encryption, and skips the
+object with a visible reason when those cannot be replayed exactly. The copy
+uses the `REPLACE` metadata directive and explicitly reapplies AES256 or KMS
+with its key id, omitting encryption only when the source has no encryption
+indication; tags are left to the OSS `Copy` default and no tagging operation is
+added. The confirmation warns that a concurrent ACL or metadata change during
+the copy can be overwritten. The bucket must still be never-versioned, the
+fresh-`HEAD` ETag and source-class conditions still apply, and a post-copy
+`HEAD` must confirm identity, target class, size, exact metadata, and
+encryption. A mismatch is not success and is not retried or rolled back. A
+started job is not replayed on resume or retry; its remaining keys require a
+fresh inspection, preflight, and confirmation. Official field semantics are on
+the [CopyObject](https://help.aliyun.com/zh/oss/developer-reference/copyobject),
+[HeadObject](https://help.aliyun.com/zh/oss/developer-reference/headobject), and
+[GetObjectAcl](https://help.aliyun.com/zh/oss/developer-reference/getobjectacl)
+pages.
 
 **Restore.** `RestoreObject` requests a temporary copy; it does not change the
 object's storage class. Restore requests, restored capacity, the temporary
@@ -306,12 +349,13 @@ single broader RAM action, so the official RAM policy page is authoritative.
 | `ListObjectsV2` | `oss:ListObjects` | Read-only browse of prefixes, folders, and pages. |
 | `GetBucketVersioning` | `oss:GetBucketVersioning` | Refuse an upload or class-changing copy when the bucket has ever enabled versioning; delete does not call it. |
 | `HeadObject` | `oss:GetObject` | Fresh source identity, upload verification, restore status, and post-copy checks. |
+| `GetObjectAcl` | `oss:GetObjectAcl` | Exact current object ACL read before a preserved manual class-changing copy; a denial or unusable ACL skips the object. |
 | `GetObject` | `oss:GetObject` | Download of a readable object or restored copy. |
 | `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload` | `oss:PutObject` | Default Standard multipart upload. |
 | `PutObject` | `oss:PutObject` | Optional direct-to-class upload. |
 | `ListParts` | `oss:ListParts` | Part reconciliation after a resume; not the source of the completion list. |
 | `AbortMultipartUpload` | `oss:AbortMultipartUpload` | Discarding an incomplete multipart attempt. |
-| `CopyObject` | `oss:GetObject`, `oss:PutObject` | Same-key class-changing copy. |
+| `CopyObject` | `oss:GetObject`, `oss:PutObject` | Same-key class-changing copy; the preserved manual path reads the source ACL with `GetObjectAcl`. |
 | `RestoreObject` | `oss:RestoreObject` | Manual restore of an archived object. |
 | `DeleteObject`, `DeleteMultipleObjects` | `oss:DeleteObject` | Manual delete, including quiet/batch delete. |
 
@@ -321,7 +365,10 @@ implemented. A restricted RAM principal that cannot call `ListBuckets` can still
 use a manually entered bucket path with the object-level actions it is granted.
 If a source object is KMS-encrypted, the same-key `CopyObject` also needs
 `kms:GenerateDataKey` and `kms:Decrypt` according to the official page; an
-unencrypted or AES256-only object does not.
+unencrypted or AES256-only object does not. The preserved manual class-changing
+copy also requires `oss:GetObjectAcl` to read the current object ACL before
+proceeding; a denial or unparseable response is a definitive skip before any
+write.
 
 ## Lowest-risk first trial
 
@@ -356,14 +403,20 @@ Archive region list. This README does not pin regions or live prices.
 - **No overwrite:** a same-name object is a conflict, skipped or auto-renamed;
   multipart completion remains create-only with `x-oss-forbid-overwrite`.
 - **Verified automatic, confirmed manual:** automatic archiving applies only to
-  objects this app uploaded and verified. Manual restore, download, and delete
-  apply only to an explicit confirmed selection of supported objects. Manual
-  class change is intended for any explicitly confirmed supported object, but
-  the current OSS adapter accepts only app-verified uploaded objects and skips
-  others with a visible reason while ACL/custom-metadata preservation cannot be
-  proven by the same-key copy and HEAD ETag.
-- **Fresh HEAD before copy:** the current source ETag is read immediately before
-  the copy; it is a source-change check, not a destination CAS.
+  objects this app uploaded and verified and uses the engine's guarded
+  transition. Manual restore, download, and delete apply only to an explicit
+  confirmed selection of supported objects. Manual class change also applies
+  only to an explicit confirmed selection and uses the preserved same-key copy
+  for every selected key regardless of app origin, so the engine transition
+  remains automatic-only. The preserved copy proceeds only when the exact
+  current ACL, six standard HTTP metadata fields, user metadata, and supported
+  encryption (including its absence) can be read and replayed; otherwise it is
+  skipped with a visible reason. The confirmation discloses that a concurrent
+  ACL or metadata change can be overwritten, and a started job is never
+  replayed automatically.
+- **Fresh HEAD before copy:** the current source ETag and eligible source class
+  are read immediately before the copy; it is a source-change check, not a
+  destination CAS.
 - **Fail closed:** unknown or ambiguous states never become `Archived`, a
   verified object, a completed download, or a successful delete.
 - **Local settings, Keychain secrets:** non-secret configuration stays local and

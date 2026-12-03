@@ -15,10 +15,14 @@ path = "src/lib.rs"
 async-trait = "0.1.92"
 futures-util = "0.3"
 objport-core = { path = "../core" }
-# Pinned to the squash-merged SDK main revision. Cargo fetches this exact
+# Pinned to the exact squash-merged SDK main revision. Cargo fetches this exact
 # revision from GitHub; there is no registry release and no mutable sibling
 # checkout.
-oss-native-sdk = { git = "https://github.com/bigtomcat6/alibabacloud-oss.git", rev = "da79e2bf693603c0e1f931143cbdb1be0aa68621", version = "=0.1.0" }
+#
+# This revision includes GetObjectAcl (PR #2) and the optional HEAD/copy
+# metadata options (`HeadObject::send_with_copy_metadata`, CopyObject
+# REPLACE/ACL builder options).
+oss-native-sdk = { git = "https://github.com/bigtomcat6/alibabacloud-oss.git", rev = "2be39c38d783932fc098c5d57ea85f5984c5c3c3", version = "=0.1.0" }
 
 [dev-dependencies]
 tempfile = "3"

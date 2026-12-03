@@ -771,7 +771,6 @@ impl JobQueue {
     pub fn planner(&self) -> ActionPlanner {
         ActionPlanner::new(
             self.storage.clone(),
-            self.engine.clone(),
             self.capabilities.clone(),
             self.state.stamp(),
         )
@@ -988,7 +987,10 @@ pub(crate) async fn run_worker(
                                 state.enqueue(id);
                             }
                         }
-                    } else if !succeeded {
+                    } else if !succeeded && spec.kind() != JobKind::ChangeClass {
+                        // A started class change is never replayed from a
+                        // stored spec: a same-key copy may already have
+                        // applied, so it needs a fresh inspect/preflight.
                         retryable.insert(id, spec);
                     } else {
                         specs.remove(&id);
@@ -1111,12 +1113,32 @@ pub(crate) async fn run_worker(
                 state.emit(JobEvent::QueueChanged(state.snapshot()));
             }
             Ok(Command::RetryFailed) => {
-                let retry_ids: Vec<JobId> = state
-                    .lock_jobs()
-                    .iter()
-                    .filter(|(_, job)| job.phase == JobPhase::Failed)
-                    .map(|(id, _)| *id)
-                    .collect();
+                let (retry_ids, blocked_class_changes): (Vec<JobId>, usize) = {
+                    let jobs = state.lock_jobs();
+                    let retry_ids = jobs
+                        .iter()
+                        .filter(|(_, job)| {
+                            job.phase == JobPhase::Failed && job.kind != JobKind::ChangeClass
+                        })
+                        .map(|(id, _)| *id)
+                        .collect();
+                    let blocked = jobs
+                        .values()
+                        .filter(|job| {
+                            job.phase == JobPhase::Failed && job.kind == JobKind::ChangeClass
+                        })
+                        .count();
+                    (retry_ids, blocked)
+                };
+                if blocked_class_changes > 0 {
+                    state.log(JobLog::new(
+                        crate::jobs::log::LogLevel::Warning,
+                        None,
+                        format!(
+                            "{blocked_class_changes} storage-class change job(s) were not replayed; a fresh inspect, preflight and confirmation is required."
+                        ),
+                    ));
+                }
                 for id in retry_ids {
                     if in_flight.contains(&id) {
                         continue;
@@ -1212,14 +1234,7 @@ async fn run_one(
             crate::jobs::actions::run_restore(state.clone(), storage.clone(), id, plan).await
         }
         JobSpec::ChangeClass(plan) => {
-            crate::jobs::actions::run_change_class(
-                state.clone(),
-                storage.clone(),
-                engine.clone(),
-                id,
-                plan,
-            )
-            .await
+            crate::jobs::actions::run_change_class(state.clone(), storage.clone(), id, plan).await
         }
         JobSpec::CreateFolder(plan) => {
             crate::jobs::actions::run_create_folder(state.clone(), storage.clone(), id, plan).await

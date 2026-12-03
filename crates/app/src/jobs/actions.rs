@@ -4,23 +4,24 @@
 //!
 //! Delete submits the exact confirmed keys in quiet batches of at most 1000;
 //! it never re-lists the prefix at apply time. Restore delegates class/day and
-//! ongoing-skip policy to `request_restore`. Class changes are app-owned only:
-//! the core engine's confirmed transition is used, never a browse copy. Folder
-//! creation and fragment abort are exact-key core operations.
+//! ongoing-skip policy to `request_restore`. Manual class changes use the
+//! adapter's preserved same-key copy for every eligible selected object,
+//! regardless of origin; the upload path keeps its own guarded engine
+//! transition. Folder creation and fragment abort are exact-key core
+//! operations.
 #![allow(clippy::result_large_err)]
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use objport_core::browser::{BrowseError, BrowseStorageHandle, RestoreOutcome};
-use objport_core::engine::ManualTransitionConfirmation;
 use objport_core::object_actions::request_restore;
-use objport_core::{ObjectKey, TransitionOutcome};
+use objport_core::{ManualCopyRequest, ObjectIdentity, ObjectKey, StorageError};
 
 use crate::jobs::browse::{Diagnostics, ErrorClass};
 use crate::jobs::log::{JobLog, LogLevel};
 use crate::jobs::plan::{
-    ChangeClassPlan, CreateFolderPlan, DeletePlan, FragmentCleanupPlan, RestorePlan,
+    ChangeClassPlan, ClassMove, CreateFolderPlan, DeletePlan, FragmentCleanupPlan, RestorePlan,
 };
 use crate::jobs::queue::{JobFailure, JobId, JobPhase, SharedState};
 use crate::jobs::scope::key_under_prefix;
@@ -306,64 +307,98 @@ pub(crate) async fn run_restore(
 
 pub(crate) async fn run_change_class(
     state: Arc<SharedState>,
-    _storage: BrowseStorageHandle,
-    engine: Option<Arc<objport_core::Engine>>,
+    storage: BrowseStorageHandle,
     id: JobId,
     plan: ChangeClassPlan,
 ) -> Result<(), JobFailure> {
     guard(&state, plan.scope())?;
-    let engine = engine
-        .ok_or_else(|| JobFailure::failed("Class change requires the durable upload engine."))?;
     let total = plan.moves().len() as u64;
+    state.update(id, |job| {
+        job.bytes_done = 0;
+        job.bytes_total = total;
+        job.message = format!("Copying {total} confirmed object(s) with preserved ACL/metadata");
+    });
     let mut changed = 0_u64;
     let mut skipped = 0_u64;
     let mut failed = Vec::new();
-    for move_ in plan.moves() {
+    // A key counts as started once the copy call is issued. A pause observed
+    // later must not turn the whole plan back into a resumable checkpoint: a
+    // same-key copy may already have applied even when its response was
+    // uncertain. Only a pause seen before the first key is safe to resume.
+    // `index` is the number of keys already started at this point: each
+    // completed iteration issues exactly one copy call, and the only other exit
+    // in the body returns early, so no later iteration runs.
+    for (index, move_) in plan.moves().iter().enumerate() {
         if state.paused.load(Ordering::SeqCst) {
-            return pause_action(state, id, changed, total, "storage-class change");
+            if index == 0 {
+                return pause_action(state, id, changed, total, "storage-class change");
+            }
+            // The current key (if any) has already finished its copy and
+            // post-copy provider checks at this point. Keep earlier outcomes
+            // and require a fresh inspect/preflight/confirmation for the rest.
+            return Err(pause_after_start_failure(
+                &state,
+                id,
+                plan.moves(),
+                index,
+                changed,
+                skipped,
+                &failed,
+            ));
         }
         ensure_in_scope(plan.scope(), &move_.key)?;
         let key = ObjectKey::new(&move_.key).map_err(|message| {
             JobFailure::failed(format!("invalid confirmed key {}: {message}", move_.key))
         })?;
-        match engine
-            .transition_key_confirmed(
-                &key,
-                plan.target_class,
-                ManualTransitionConfirmation::app_owned_confirmed(),
-            )
+        match storage
+            .copy_manual(ManualCopyRequest {
+                key: &key,
+                class: plan.target_class,
+                expected_source_class: move_.from,
+                expected: &ObjectIdentity {
+                    etag: move_.etag.clone(),
+                    version_id: None,
+                },
+                max_bytes: plan.max_bytes,
+            })
             .await
         {
-            Ok(report) => match report.outcome {
-                TransitionOutcome::Archived | TransitionOutcome::AlreadyArchived => {
-                    changed += 1;
-                    state.update(id, |job| {
-                        job.bytes_done = changed;
-                        job.bytes_total = total;
-                        job.message = format!(
-                            "Changed {changed} of {total} app-owned object(s) to {}",
-                            plan.target_class
-                        );
-                    });
-                }
-                TransitionOutcome::NotEligible(reason) => {
-                    skipped += 1;
-                    let detail = report.detail.as_deref().unwrap_or(reason.as_str());
-                    state.log(JobLog::new(
-                        LogLevel::Warning,
-                        Some(id),
-                        format!(
-                            "{} was verified but not transitioned to {}: {detail}",
-                            move_.key, plan.target_class
-                        ),
-                    ));
-                }
-            },
+            Ok(result) => {
+                changed += 1;
+                state.update(id, |job| {
+                    job.bytes_done = changed;
+                    job.bytes_total = total;
+                    job.message = format!(
+                        "Copied {changed} of {total} object(s) to {}; refs at {}",
+                        plan.target_class,
+                        result.identity.etag.as_deref().unwrap_or("unknown")
+                    );
+                });
+            }
+            Err(StorageError::Unsupported { message }) => {
+                // The adapter read the exact ACL/metadata/protection
+                // and definitively refused before any mutation. That
+                // is a visible skip, not a failed copy.
+                skipped += 1;
+                state.log(JobLog::new(
+                    LogLevel::Warning,
+                    Some(id),
+                    format!(
+                        "{} was skipped for the preserved copy to {}: {message}",
+                        move_.key, plan.target_class
+                    ),
+                ));
+            }
             Err(error) => {
+                let conflict = matches!(error, StorageError::Conflict { .. });
                 state.log(JobLog::new(
                     LogLevel::Error,
                     Some(id),
-                    format!("Class change failed for {}: {error}", move_.key),
+                    format!(
+                        "Preserved copy failed for {} ({}): {error}. No automatic retry or rollback was performed.",
+                        move_.key,
+                        if conflict { "not applied" } else { "outcome must be checked" }
+                    ),
                 ));
                 failed.push(format!("{}: {error}", move_.key));
             }
@@ -371,7 +406,7 @@ pub(crate) async fn run_change_class(
     }
     if !failed.is_empty() {
         return Err(JobFailure::failed(format!(
-            "Changed {changed} object(s); {skipped} were not eligible; {} failed. {}",
+            "Changed {changed} object(s); {skipped} were not eligible; {} failed. No automatic retry or rollback was performed. {}",
             failed.len(),
             failed.join("; ")
         )));
@@ -380,11 +415,60 @@ pub(crate) async fn run_change_class(
         id,
         JobPhase::Completed,
         format!(
-            "Changed {changed} app-owned verified object(s) to {}; {skipped} were not eligible. No multipart-copy fallback was used.",
+            "Changed {changed} object(s) to {} with preserved ACL/metadata copies; {skipped} were not eligible. No multipart-copy fallback was used.",
             plan.target_class
         ),
     );
     Ok(())
+}
+
+/// Finish a started class-change job as `NeedsAttention` instead of leaving a
+/// resumable checkpoint behind. The earlier outcomes stay visible and the
+/// remaining keys are named for a fresh inspect/preflight/confirmation.
+fn pause_after_start_failure(
+    state: &SharedState,
+    id: JobId,
+    moves: &[ClassMove],
+    index: usize,
+    changed: u64,
+    skipped: u64,
+    failed: &[String],
+) -> JobFailure {
+    let unattempted = &moves[index..];
+    const MAX_LISTED_KEYS: usize = 20;
+    for move_ in unattempted.iter().take(MAX_LISTED_KEYS) {
+        state.log(JobLog::new(
+            LogLevel::Warning,
+            Some(id),
+            format!("Not attempted after pause: {}", move_.key),
+        ));
+    }
+    if unattempted.len() > MAX_LISTED_KEYS {
+        state.log(JobLog::new(
+            LogLevel::Warning,
+            Some(id),
+            format!(
+                "{} more key(s) were not attempted after pause.",
+                unattempted.len() - MAX_LISTED_KEYS
+            ),
+        ));
+    }
+    let mut listed = unattempted
+        .iter()
+        .take(MAX_LISTED_KEYS)
+        .map(|move_| move_.key.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if unattempted.len() > MAX_LISTED_KEYS {
+        listed.push_str(&format!(" (+{} more)", unattempted.len() - MAX_LISTED_KEYS));
+    }
+    let message = format!(
+        "Paused after work started: changed {changed}, skipped {skipped}, {} failed; {} key(s) were not attempted: {listed}. The plan is not replayed on resume or retry; run a fresh inspect, preflight and confirmation before continuing.",
+        failed.len(),
+        unattempted.len()
+    );
+    state.log(JobLog::new(LogLevel::Warning, Some(id), message.clone()));
+    JobFailure::attention(message)
 }
 
 pub(crate) async fn run_create_folder(

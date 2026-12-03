@@ -12,11 +12,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use objport_core::browser::{collect_directory, collect_fragments, BrowseStorageHandle};
 use objport_core::object_actions::RestorePolicy;
-use objport_core::{Engine, ObjectKey, ObjectStatus, StorageClass};
+use objport_core::{
+    ManualCopyCheck, ManualCopyCheckRequest, ObjectKey, StorageClass, StorageError,
+};
 
 use crate::jobs::browse::{
     is_archive_class, relative_download_path, validate_action_key, validate_folder_key,
@@ -37,13 +38,11 @@ pub struct FragmentInfo {
     pub storage_class: StorageClass,
 }
 
-/// Build typed, unconfirmed plans. The planner holds the core browse handle,
-/// an optional upload engine (required only for app-owned class changes), and
-/// the adapter capability set. It performs no mutation.
+/// Build typed, unconfirmed plans. The planner holds the core browse handle
+/// and the adapter capability set. It performs no mutation.
 #[derive(Clone)]
 pub struct ActionPlanner {
     storage: BrowseStorageHandle,
-    engine: Option<Arc<Engine>>,
     capabilities: BrowseCapabilities,
     scope: ScopeStamp,
 }
@@ -51,13 +50,11 @@ pub struct ActionPlanner {
 impl ActionPlanner {
     pub(crate) fn new(
         storage: BrowseStorageHandle,
-        engine: Option<Arc<Engine>>,
         capabilities: BrowseCapabilities,
         scope: ScopeStamp,
     ) -> Self {
         Self {
             storage,
-            engine,
             capabilities,
             scope,
         }
@@ -206,9 +203,12 @@ impl ActionPlanner {
         })
     }
 
-    /// Preflight an app-owned storage-class change. The upload engine is the
-    /// authority: only a verified manifest row can be transitioned. Oversize,
-    /// unsupported, unowned and already-target rows are skipped; there is no
+    /// Preflight a storage-class change. Every eligible manually selected
+    /// object uses the adapter's preserved manual-copy preflight, which must
+    /// prove that the exact current ACL, metadata and encryption can be
+    /// reapplied. A local upload receipt does not change that: the receipt
+    /// cannot prove the remote ACL or metadata is still what this app wrote.
+    /// Oversize, unsupported and already-target rows are skipped; there is no
     /// multipart-copy fallback.
     pub async fn plan_change_class(
         &self,
@@ -222,11 +222,6 @@ impl ActionPlanner {
                 "Standard is the upload class; it is not a transition target".into(),
             ));
         }
-        let engine = self.engine.as_ref().ok_or_else(|| {
-            PlanError::Unsupported(
-                "class change requires the durable upload engine (app-owned objects only)".into(),
-            )
-        })?;
         if !self.capabilities.can_change_to(request.target_class) {
             return Err(PlanError::Unsupported(format!(
                 "class change to {}",
@@ -273,7 +268,6 @@ impl ActionPlanner {
                     object,
                     request.target_class,
                     max_bytes,
-                    engine,
                     &mut moves,
                     &mut skipped,
                 )
@@ -516,7 +510,6 @@ impl ActionPlanner {
         object: BrowseObject,
         target: StorageClass,
         max_bytes: u64,
-        engine: &Arc<Engine>,
         moves: &mut Vec<ClassMove>,
         skipped: &mut Vec<PlanSkip>,
     ) -> Result<(), PlanError> {
@@ -531,34 +524,15 @@ impl ActionPlanner {
             return Ok(());
         }
         let key = ObjectKey::new(&object.key).map_err(PlanError::InvalidInput)?;
-        let snapshot = engine
-            .snapshot_key(&key)
-            .map_err(|error| PlanError::InvalidInput(error.to_string()))?;
-        let Some(snapshot) = snapshot else {
-            skipped.push(PlanSkip {
-                key: object.key,
-                reason: "not registered and verified by this application".to_owned(),
-            });
-            return Ok(());
-        };
-        if snapshot.status != ObjectStatus::Verified {
-            skipped.push(PlanSkip {
-                key: object.key,
-                reason: format!(
-                    "durable status {} is not eligible; only a verified app-owned object can change class",
-                    snapshot.status.as_str()
-                ),
-            });
-            return Ok(());
-        }
-        let from = snapshot.storage_class.unwrap_or(snapshot.desired_class);
-        if from != object.class || snapshot.fingerprint.size != object.size {
-            skipped.push(PlanSkip {
-                key: object.key,
-                reason: "remote class or size does not match the verified manifest".into(),
-            });
-            return Ok(());
-        }
+
+        // Every explicitly confirmed manual selection uses the same preserved
+        // strategy, even when a durable verified upload row exists. The local
+        // manifest cannot prove the object's current ACL or metadata is still
+        // the one this app wrote, so origin does not make the guarded engine
+        // transition safe here. The current ACL, standard HTTP metadata, user
+        // metadata and encryption must all be reproducible exactly. A refusal
+        // is a visible skip, never a fallback to the bucket-default ACL.
+        let from = object.class;
         if from == target {
             skipped.push(PlanSkip {
                 key: object.key,
@@ -566,60 +540,59 @@ impl ActionPlanner {
             });
             return Ok(());
         }
-        if snapshot.fingerprint.size > max_bytes {
+        if object.size > max_bytes {
             skipped.push(PlanSkip {
                 key: object.key,
                 reason: format!(
                     "oversize: {} bytes exceeds the {max_bytes}-byte same-key copy limit; stays in {}",
-                    snapshot.fingerprint.size, from
+                    object.size, from
                 ),
             });
             return Ok(());
         }
-        let capabilities = engine
-            .capabilities(&key, snapshot.fingerprint.size)
-            .await
-            .map_err(|error| {
-                PlanError::InvalidInput(format!(
-                    "could not read adapter class capabilities for {}: {error}",
-                    object.key
-                ))
-            })?;
-        let Some(transition) = capabilities.transition.as_ref() else {
+        let Some(etag) = object
+            .etag
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+        else {
             skipped.push(PlanSkip {
                 key: object.key,
-                reason: "adapter did not advertise a same-key transition capability".to_owned(),
+                reason: "no usable source ETag was observed; refusing an unconditional copy"
+                    .to_owned(),
             });
             return Ok(());
         };
-        if !transition.same_key || !transition.classes.contains(&target) {
-            skipped.push(PlanSkip {
-                key: object.key,
-                reason: format!("adapter does not support a same-key transition to {target}"),
-            });
-            return Ok(());
-        }
-        if transition
-            .max_bytes
-            .is_some_and(|limit| snapshot.fingerprint.size > limit)
+        match self
+            .storage
+            .check_manual_copy(ManualCopyCheckRequest {
+                key: &key,
+                class: target,
+            })
+            .await
         {
-            skipped.push(PlanSkip {
+            Ok(ManualCopyCheck::Eligible) => moves.push(ClassMove {
                 key: object.key,
-                reason: format!(
-                    "oversize: {} bytes exceeds the adapter transition limit",
-                    snapshot.fingerprint.size
-                ),
-            });
-            return Ok(());
+                from,
+                to: target,
+                size: object.size,
+                etag: Some(etag),
+                sha256: object.sha256,
+            }),
+            Ok(ManualCopyCheck::Ineligible { reason }) => skipped.push(PlanSkip {
+                key: object.key,
+                reason,
+            }),
+            Err(StorageError::Unsupported { message }) => skipped.push(PlanSkip {
+                key: object.key,
+                reason: message,
+            }),
+            Err(error) => {
+                return Err(PlanError::Remote(objport_core::browser::BrowseError::from(
+                    error,
+                )))
+            }
         }
-        moves.push(ClassMove {
-            key: object.key,
-            from,
-            to: target,
-            size: snapshot.fingerprint.size,
-            etag: object.etag,
-            sha256: object.sha256,
-        });
         Ok(())
     }
 

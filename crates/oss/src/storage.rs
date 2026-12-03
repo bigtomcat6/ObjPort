@@ -5,21 +5,22 @@ use async_trait::async_trait;
 use objport_core::{
     AbortRequest, ChecksumSupport, CompleteRequest, CompletedMultipart, CreateEligibility,
     ExistingObject, HeadObject, HeadRequest, InitiateRequest, InitiateResult, ListPartsPage,
-    ListPartsRequest, ObjectKey, PartInfo, PortableMetadata, PrepareRequest, PreparedCreate,
-    Storage, StorageCapabilities, StorageClass, StorageError, Target, TransitionCapability,
+    ListPartsRequest, ManualCopyCheck, ManualCopyCheckRequest, ManualCopyRequest, ManualCopyResult,
+    ObjectKey, PartInfo, PortableMetadata, PrepareRequest, PreparedCreate, Storage,
+    StorageCapabilities, StorageClass, StorageError, Target, TransitionCapability,
     TransitionRequest, TransitionResult, UploadPartRequest, UploadedPart,
 };
 use oss_native_sdk::{
-    Client, CompletedPart, Credentials, ETag, Error as SdkError, HeadObjectResponse,
-    ServerSideEncryption, VersioningStatus,
+    Client, CompletedPart, CopyObjectMetadata, Credentials, ETag, Error as SdkError,
+    HeadObjectResponse, ObjectAcl, ServerSideEncryption, VersioningStatus,
 };
 
 use crate::config::{OssConfig, OssConfigError, COPY_TRANSITION_MAX_BYTES, PROVIDER};
-use crate::error::{map_error, map_head_error, map_initiate_error};
+use crate::error::{map_error, map_head_error, map_initiate_error, map_manual_acl_error};
 use crate::mapping::{
     attempt_token_from_head_metadata, copy_encryption, copy_encryption_preserved, crc64_checksum,
-    object_identity, portable_metadata_headers, sha256_from_head_metadata, storage_class_from_oss,
-    storage_class_to_oss,
+    manual_copy_encryption_preserved, object_identity, portable_metadata_headers,
+    sha256_from_head_metadata, storage_class_from_oss, storage_class_to_oss,
 };
 
 /// Alibaba Cloud OSS storage adapter bound to one bucket and region.
@@ -200,6 +201,129 @@ impl OssStorage {
             crc64_xz,
             attempt_token,
         })
+    }
+
+    /// Read the exact current object ACL. A denial, an unrecognized grant or
+    /// an unparseable response is a definitive refusal before any mutation;
+    /// this method never substitutes the bucket-default ACL.
+    async fn read_exact_object_acl(&self, key: &ObjectKey) -> Result<ObjectAcl, StorageError> {
+        let response = self
+            .client
+            .get_object_acl(&self.bucket, key.as_str())
+            .send()
+            .await
+            .map_err(map_manual_acl_error)?;
+        match response.acl {
+            ObjectAcl::Unknown => Err(StorageError::Unsupported {
+                message: "the object ACL is not one of the documented values; refusing to guess and no copy was sent".into(),
+            }),
+            acl => Ok(acl),
+        }
+    }
+
+    /// Validate the source properties that must be reproducible before a
+    /// manual same-key copy. `metadata` is the opt-in HEAD-only copy metadata;
+    /// `None` means at least one observed header cannot be replayed exactly.
+    /// The checks are read-only and complete before the copy request is built.
+    fn manual_copy_source_refusal(
+        source: &HeadObjectResponse,
+        metadata: Option<&CopyObjectMetadata>,
+    ) -> Option<String> {
+        if source.version_id.is_some() {
+            return Some(
+                "source has a version id; a version-addressed manual copy is not supported".into(),
+            );
+        }
+        match source.object_type.as_deref() {
+            Some("Normal") | Some("Multipart") => {}
+            _ => {
+                return Some(
+                    "source object type is not a normal or multipart object; no copy was sent"
+                        .into(),
+                )
+            }
+        }
+        if let Err(message) = copy_encryption(source) {
+            return Some(format!("cannot preserve source encryption: {message}"));
+        }
+        if metadata.is_none() {
+            return Some(
+                "source metadata contains headers that cannot be preserved exactly; no copy was sent"
+                    .into(),
+            );
+        }
+        None
+    }
+
+    /// Storage classes the manual class-change planner accepts as a source.
+    /// This intentionally mirrors the planner's archive-class exclusion and
+    /// nothing broader: a manual copy may start from Standard or IA only.
+    fn manual_copy_source_class_eligible(class: StorageClass) -> bool {
+        !matches!(
+            class,
+            StorageClass::Archive | StorageClass::ColdArchive | StorageClass::DeepColdArchive
+        )
+    }
+
+    /// Verify the post-copy HEAD evidence that is observable. ACL equality is
+    /// not exposed by HEAD; the pre-copy GET ACL is what is reapplied, and the
+    /// human acceptance step must inspect the resulting ACL.
+    fn verify_manual_destination(
+        source: &HeadObjectResponse,
+        source_metadata: &CopyObjectMetadata,
+        expected_size: u64,
+        expected_class: StorageClass,
+        receipt_identity: &objport_core::ObjectIdentity,
+        post: &HeadObjectResponse,
+        post_metadata: Option<&CopyObjectMetadata>,
+    ) -> Result<objport_core::ObjectIdentity, StorageError> {
+        if post_metadata != Some(source_metadata) {
+            return Err(StorageError::Integrity {
+                message: "post-copy HEAD metadata did not match the exact source metadata; the copy is not reported as success and is not retried".into(),
+            });
+        }
+        // Manual preserved copies compare protection exactly. The automatic
+        // transition's bucket-default tolerance does not apply here.
+        if !manual_copy_encryption_preserved(source, post) {
+            return Err(StorageError::Integrity {
+                message: "post-copy HEAD did not report the exact source encryption (plaintext/AES256/KMS key id must match and data encryption is never replayed); the copy is not reported as success and is not retried".into(),
+            });
+        }
+        let class = post
+            .storage_class
+            .ok_or_else(|| StorageError::Integrity {
+                message: "post-copy HEAD omitted the destination storage class".into(),
+            })
+            .and_then(|class| {
+                storage_class_from_oss(class).map_err(|message| StorageError::Integrity {
+                    message: format!("post-copy HEAD {message}"),
+                })
+            })?;
+        if class != expected_class {
+            return Err(StorageError::Integrity {
+                message: "post-copy HEAD reported the wrong storage class; the copy is not reported as success".into(),
+            });
+        }
+        if post.content_length != Some(expected_size) {
+            return Err(StorageError::Integrity {
+                message: "post-copy HEAD reported a different object size; the copy is not reported as success".into(),
+            });
+        }
+        match post.object_type.as_deref() {
+            Some("Normal") | Some("Multipart") => {}
+            _ => {
+                return Err(StorageError::Integrity {
+                    message: "post-copy HEAD reported an unexpected object type; the copy is not reported as success".into(),
+                })
+            }
+        }
+        let identity = object_identity(post.etag.as_ref(), post.version_id.clone());
+        if !identity.usable() || identity != *receipt_identity {
+            return Err(StorageError::Integrity {
+                message: "post-copy HEAD identity did not match the CopyObject receipt; the copy is not reported as success and is not retried".into(),
+            });
+        }
+        Ok(identity)
     }
 
     fn complete_parts(parts: &[PartInfo]) -> Result<Vec<CompletedPart>, StorageError> {
@@ -668,6 +792,225 @@ impl Storage for OssStorage {
         }
 
         Ok(TransitionResult { identity })
+    }
+
+    async fn check_manual_copy(
+        &self,
+        request: ManualCopyCheckRequest<'_>,
+    ) -> Result<ManualCopyCheck, StorageError> {
+        if request.class == StorageClass::Standard {
+            return Ok(ManualCopyCheck::Ineligible {
+                reason: "manual copies must target a non-Standard storage class".into(),
+            });
+        }
+        // Source metadata, encryption and type are read from one opt-in HEAD.
+        // The exact ACL read is independent; either refusal keeps the object
+        // unchanged.
+        let (source, metadata) = self
+            .client
+            .head_object(&self.bucket, request.key.as_str())
+            .send_with_copy_metadata()
+            .await
+            .map_err(|error| map_head_error(request.key, error))?;
+        if let Some(reason) = Self::manual_copy_source_refusal(&source, metadata.as_ref()) {
+            return Ok(ManualCopyCheck::Ineligible { reason });
+        }
+        match self.read_exact_object_acl(request.key).await {
+            Ok(_) => Ok(ManualCopyCheck::Eligible),
+            Err(StorageError::Unsupported { message }) => {
+                Ok(ManualCopyCheck::Ineligible { reason: message })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn copy_manual(
+        &self,
+        request: ManualCopyRequest<'_>,
+    ) -> Result<ManualCopyResult, StorageError> {
+        if request.class == StorageClass::Standard {
+            return Err(StorageError::Unsupported {
+                message: "manual copies must target a non-Standard storage class".into(),
+            });
+        }
+        // The planner excludes archive-class sources. Refuse one defensively
+        // before reading anything or writing, even if a caller supplies it.
+        if !Self::manual_copy_source_class_eligible(request.expected_source_class) {
+            return Err(StorageError::Unsupported {
+                message: "the preflight source storage class is not eligible for a manual class change; no copy was sent".into(),
+            });
+        }
+        let expected_etag = request
+            .expected
+            .etag
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| StorageError::Unsupported {
+                message: "manual copies require a usable source ETag from the preflight".into(),
+            })?;
+        ETag::parse(expected_etag).map_err(|message| StorageError::Conflict {
+            message: format!("expected source ETag is invalid: {message}"),
+        })?;
+        if request.expected.version_id.is_some() {
+            return Err(StorageError::Unsupported {
+                message: "manual copies cannot condition on a source version id".into(),
+            });
+        }
+
+        // The never-versioned guard is the same hard refusal used by uploads
+        // and automatic transitions. It is checked before any source read for
+        // this copy so a versioned bucket cannot reach a mutation at all.
+        self.require_never_versioned().await?;
+
+        // Read the exact ACL before the fresh HEAD. This keeps the fresh HEAD
+        // as the last source read before the copy request.
+        let acl = self.read_exact_object_acl(request.key).await?;
+
+        let (source, source_metadata) = self
+            .client
+            .head_object(&self.bucket, request.key.as_str())
+            .send_with_copy_metadata()
+            .await
+            .map_err(|error| map_head_error(request.key, error))?;
+        if let Some(reason) = Self::manual_copy_source_refusal(&source, source_metadata.as_ref()) {
+            return Err(StorageError::Unsupported { message: reason });
+        }
+        let metadata = source_metadata.ok_or_else(|| StorageError::Unsupported {
+            message: "source metadata contains headers that cannot be preserved exactly; no copy was sent".into(),
+        })?;
+        // Read only the fields needed for a manual copy. Do not apply the
+        // app-upload CRC ownership guard here: this path intentionally serves
+        // objects with no local upload record.
+        let current_size = source
+            .content_length
+            .ok_or_else(|| StorageError::Integrity {
+                message: "source HEAD omitted Content-Length".into(),
+            })?;
+        let current_class = source
+            .storage_class
+            .ok_or_else(|| StorageError::Integrity {
+                message: "source HEAD omitted its storage class".into(),
+            })
+            .and_then(|class| {
+                storage_class_from_oss(class).map_err(|message| StorageError::Integrity {
+                    message: format!("source HEAD {message}"),
+                })
+            })?;
+        let current_identity = object_identity(source.etag.as_ref(), source.version_id.clone());
+        if current_identity != *request.expected {
+            return Err(StorageError::Conflict {
+                message: "source identity changed before the manual copy could start".into(),
+            });
+        }
+        if current_identity.version_id.is_some() {
+            return Err(StorageError::Unsupported {
+                message: "source has a version id; refusing a version-addressed manual copy".into(),
+            });
+        }
+        // A lifecycle rule can change the class without changing the ETag.
+        // Compare the fresh class with the preflight snapshot before trusting
+        // the identity, and keep the planner's archive-class exclusion here
+        // too (never broaden it).
+        if !Self::manual_copy_source_class_eligible(current_class) {
+            return Err(StorageError::Unsupported {
+                message: "the source has become an archive-class object and is not eligible for a manual class change; no copy was sent".into(),
+            });
+        }
+        if current_class != request.expected_source_class {
+            return Err(StorageError::Conflict {
+                message: "source storage class changed before the manual copy could start".into(),
+            });
+        }
+        let current_etag = current_identity
+            .etag
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| StorageError::Unsupported {
+                message: "source HEAD did not return a usable ETag".into(),
+            })?;
+        let current_etag = ETag::parse(current_etag).map_err(|message| StorageError::Conflict {
+            message: format!("source HEAD ETag is invalid: {message}"),
+        })?;
+        if current_class == request.class {
+            return Err(StorageError::Conflict {
+                message: "source is already in the requested target class".into(),
+            });
+        }
+        // Never let a caller-supplied bound relax the adapter's documented
+        // conservative limit.
+        let max_bytes = request.max_bytes.min(COPY_TRANSITION_MAX_BYTES);
+        if current_size > max_bytes {
+            return Err(StorageError::Unsupported {
+                message: format!(
+                    "source size {current_size} exceeds the conservative same-key copy bound {max_bytes}"
+                ),
+            });
+        }
+        let encryption = copy_encryption(&source).map_err(|message| StorageError::Unsupported {
+            message: format!("cannot preserve source encryption: {message}"),
+        })?;
+
+        let mut copy = self
+            .client
+            .copy_object(
+                &self.bucket,
+                request.key.as_str(),
+                &self.bucket,
+                request.key.as_str(),
+            )
+            .source_etag_match(current_etag)
+            .preserve_metadata(metadata.clone())
+            .object_acl(acl)
+            .storage_class(storage_class_to_oss(request.class));
+        // Tags are intentionally left to OSS's documented Copy default. No
+        // tagging request or tagging-directive header is sent.
+        if let Some(encryption) = encryption.as_ref() {
+            copy = copy.server_side_encryption(encryption.clone());
+        }
+
+        let response = copy.send().await.map_err(|error| {
+            // A 412 means the fresh source condition failed: OSS did not copy.
+            // It is surfaced as a conflict, never as ambiguous success.
+            if let SdkError::Service(service) = &error {
+                if service.http_status == 412 {
+                    return StorageError::Conflict {
+                        message:
+                            "the source ETag precondition failed (HTTP 412); no copy was applied"
+                                .into(),
+                    };
+                }
+            }
+            map_error(Some(request.key), None, error)
+        })?;
+        let etag = response.etag.ok_or_else(|| StorageError::Integrity {
+            message: "CopyObject response did not include an ETag".into(),
+        })?;
+        let receipt_identity = object_identity(Some(&etag), response.version_id.clone());
+
+        // A manual copy must prove that the observable destination still
+        // matches the exact source metadata and protection. A mismatch is a
+        // definitive non-success; it is never retried and never rolled back.
+        let (post, post_metadata) = self
+            .client
+            .head_object(&self.bucket, request.key.as_str())
+            .send_with_copy_metadata()
+            .await
+            .map_err(|error| StorageError::Integrity {
+                message: format!(
+                    "post-copy HEAD failed after the copy applied; reconcile manually: {}",
+                    map_head_error(request.key, error)
+                ),
+            })?;
+        let identity = Self::verify_manual_destination(
+            &source,
+            &metadata,
+            current_size,
+            request.class,
+            &receipt_identity,
+            &post,
+            post_metadata.as_ref(),
+        )?;
+        Ok(ManualCopyResult { identity })
     }
 }
 
