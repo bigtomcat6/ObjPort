@@ -17,7 +17,7 @@ use objport_core::browser::Discovery;
 
 use crate::bridge::TransferBridge;
 use crate::browser_state::{BrowserState, ConnectionId};
-use crate::connections::{ConnectionSettings, ThemePreference};
+use crate::connections::{Connection, ConnectionSettings, ThemePreference};
 use crate::credentials::CredentialStore;
 use crate::Locale;
 
@@ -39,6 +39,13 @@ pub trait BrowserProvider: Send + Sync + 'static {
     ) -> Option<BrowseStorageHandle> {
         self.browse(connection, bucket)
     }
+
+    /// Replace one persisted connection after an edit. Implementations that
+    /// derive handles lazily should install that connection and invalidate only
+    /// its caches; already-issued bucket handles keep the endpoint and
+    /// credentials they were built with. Stateless demo adapters can keep the
+    /// default no-op.
+    fn replace_connection(&self, _connection: &Connection) {}
 
     /// Replace the saved-profile snapshot after an edit. Implementations that
     /// derive handles lazily should rebuild their connection map; stateless
@@ -64,6 +71,10 @@ impl BrowserProvider for RegionalProvider {
         region: &str,
     ) -> Option<BrowseStorageHandle> {
         self.0.browse_with_region(connection, bucket, region)
+    }
+
+    fn replace_connection(&self, connection: &Connection) {
+        self.0.replace_connection(connection.clone());
     }
 
     fn refresh_connections(&self, connections: &[crate::connections::Connection]) {

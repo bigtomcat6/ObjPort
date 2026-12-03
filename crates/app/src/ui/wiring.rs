@@ -456,7 +456,7 @@ impl ObjPortApp {
             Some(
                 settings
                     .update_connection(&id, &draft, None)
-                    .map(|_| settings),
+                    .map(|update| (settings, update.connection)),
             )
         });
         self.tasks.push(cx.spawn(async move |weak, cx| {
@@ -466,7 +466,17 @@ impl ObjPortApp {
                     return;
                 }
                 match result {
-                    Some(Ok(settings)) => this.connections = settings,
+                    Some(Ok((settings, saved_connection))) => {
+                        this.connections = settings;
+                        // Publish exactly the entry just persisted so the live
+                        // registry resolves the saved bucket without a full
+                        // profile refresh. This invalidates only that
+                        // connection's cached session/regions. Already-frozen
+                        // write handles keep the endpoint and credentials they
+                        // were built with, and the generation guard above
+                        // rejects a completion from an older profile.
+                        this.provider.replace_connection(&saved_connection);
+                    }
                     Some(Err(error)) => this.set_toast(ToastLevel::Error, error.to_string()),
                     None => this.set_toast(
                         ToastLevel::Warning,

@@ -801,6 +801,10 @@ impl crate::ui::BrowserProvider for ProviderRegistry {
         ProviderRegistry::browse_with_region(self, connection, bucket, region)
     }
 
+    fn replace_connection(&self, connection: &Connection) {
+        ProviderRegistry::replace_connection(self, connection.clone());
+    }
+
     fn refresh_connections(&self, connections: &[Connection]) {
         self.replace_connections(connections.iter().cloned());
     }
@@ -1344,6 +1348,7 @@ mod tests {
             .save(&saved.access_key_id, &SecretString::new("synthetic-secret"))
             .unwrap();
         let registry = Arc::new(ProviderRegistry::new(vec![saved.clone()], store));
+        let provider: Arc<dyn crate::ui::BrowserProvider> = registry.clone();
 
         let connection_id = crate::browser_state::ConnectionId::new(saved.id.as_str().to_owned());
         let mut browser = crate::browser_state::BrowserState::new();
@@ -1369,13 +1374,19 @@ mod tests {
         assert!(browser.manual_bucket_allowed(&connection_id));
 
         // The profile still has no bucket. The shell adds the manual bucket,
-        // then asks the provider for its first listing with the chosen region.
+        // then asks the provider for its first listing with the chosen region
+        // through the BrowserProvider seam (`resolve_bucket`).
         let manual = browser
             .add_manual_bucket(&connection_id, "manual-sg", "ap-southeast-1")
             .expect("manual bucket");
-        let handle = registry
-            .remember_bucket(saved.id.as_str(), manual.name(), manual.region())
-            .expect("manual region is accepted");
+        assert!(provider.browse(saved.id.as_str(), "manual-sg").is_none());
+        let handle = provider
+            .browse_with_region(saved.id.as_str(), "manual-sg", "ap-southeast-1")
+            .expect("region-aware provider seam");
+        assert_eq!(
+            handle.target().scope(),
+            "provider=oss\u{1f}bucket=manual-sg\u{1f}region=ap-southeast-1"
+        );
         let folder = crate::browser_state::FolderId::root(manual.clone());
         let open = browser.open_folder(folder);
         let list_job = open.list.expect("first folder listing");
@@ -1388,18 +1399,11 @@ mod tests {
         assert_eq!(page.objects.len(), 1);
         assert_eq!(page.objects[0].key.as_str(), "manual.txt");
 
-        // The shell's BrowserProvider seam now carries the full bucket
-        // identity on every listing. This is the exact method it calls.
-        let provider: Arc<dyn crate::ui::BrowserProvider> = registry.clone();
-        let first_via_trait = provider
-            .browse_with_region(saved.id.as_str(), "manual-sg", "ap-southeast-1")
-            .expect("region-aware provider seam");
-        assert_eq!(
-            first_via_trait.target().scope(),
-            "provider=oss\u{1f}bucket=manual-sg\u{1f}region=ap-southeast-1"
-        );
-        // Name-only lookup also works after remember_bucket, for older call
-        // sites that do not pass the region.
+        // The explicit remember path additionally supports older name-only
+        // call sites until a profile snapshot is published.
+        assert!(registry
+            .remember_bucket(saved.id.as_str(), "manual-sg", "ap-southeast-1")
+            .is_some());
         assert!(provider.browse(saved.id.as_str(), "manual-sg").is_some());
 
         // The saved profile now contains the bucket. Replacing this one
