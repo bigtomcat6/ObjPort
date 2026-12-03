@@ -1,0 +1,21 @@
+[package]
+name = "objport-oss"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Alibaba Cloud OSS storage adapter for ObjPort"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "objport_oss"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1.92"
+objport-core = { path = "../core" }
+oss-native-sdk = { path = "../../../alibabacloud-oss", version = "=0.1.0" }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }

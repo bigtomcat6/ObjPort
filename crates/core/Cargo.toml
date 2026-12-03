@@ -1,0 +1,32 @@
+[package]
+name = "objport-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Vendor-neutral multipart upload engine for ObjPort"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "objport_core"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = "0.1.92"
+crc = "3.4"
+fs4 = "0.6"
+futures-util = "0.3"
+hex = "0.4"
+rusqlite = { version = "0.43", default-features = false, features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+
+[dev-dependencies]
+filetime = "0.2"
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

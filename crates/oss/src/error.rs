@@ -1,0 +1,428 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Mapping from `oss-native-sdk` failures to ObjPort's typed storage errors.
+//!
+//! Missing-object and missing-upload states are recognized only from their
+//! documented HTTP status plus OSS error code, with one documented exception:
+//! a bodyless `HEAD` 404 is the provider's missing-object answer because HTTP
+//! forbids a HEAD response body. A plain `403` is always a permanent
+//! authorization failure, never "missing". A service error that may have
+//! applied a mutation is reported as transient/ambiguous so a caller can
+//! reconcile instead of treating it as success.
+
+use objport_core::{ObjectKey, StorageError};
+use oss_native_sdk::{Error as SdkError, InvalidInput, OutcomeUnknown, ServiceError};
+
+/// Map an SDK error for an object-keyed operation.
+///
+/// `upload_id` is supplied only for multipart operations so a documented
+/// `NoSuchUpload` can become [`StorageError::MissingUpload`].
+pub(crate) fn map_error(
+    key: Option<&ObjectKey>,
+    upload_id: Option<&str>,
+    error: SdkError,
+) -> StorageError {
+    match error {
+        SdkError::InvalidInput(error) => map_invalid_input(&error),
+        SdkError::OutcomeUnknown(error) => map_outcome_unknown(&error),
+        SdkError::Service(error) => map_service_error(key, upload_id, &error),
+    }
+}
+
+/// Map an error from a `HeadObject` request.
+///
+/// A HEAD 404 is the provider's explicit answer that the object does not exist.
+/// OSS often cannot return an error body for HEAD, so a missing code is still
+/// the documented not-found path. A different 404 code (for example a missing
+/// bucket) is not an object-missing answer and fails closed.
+pub(crate) fn map_head_error(key: &ObjectKey, error: SdkError) -> StorageError {
+    if let SdkError::Service(service) = &error {
+        if service.http_status == 404 {
+            return match service.code.as_deref() {
+                None | Some("NoSuchKey") => StorageError::MissingObject {
+                    key: key.to_string(),
+                },
+                Some(_) => StorageError::Permanent {
+                    message: service_detail(service),
+                },
+            };
+        }
+    }
+    map_error(Some(key), None, error)
+}
+
+/// InitiateMultipartUpload is special: a lost upload id cannot be reconciled by
+/// the adapter, so an ambiguous initiate is a terminal failure instead of a
+/// resumable transient error.
+pub(crate) fn map_initiate_error(key: &ObjectKey, error: SdkError) -> StorageError {
+    let ambiguous = match &error {
+        SdkError::OutcomeUnknown(_) => true,
+        SdkError::Service(service) => service.may_have_applied || service.http_status >= 500,
+        SdkError::InvalidInput(_) => false,
+    };
+    if ambiguous {
+        return StorageError::Permanent {
+            message: format!(
+                "InitiateMultipartUpload outcome is unknown and no upload id can be resumed: {}",
+                sanitized_sdk_detail(&error)
+            ),
+        };
+    }
+    map_error(Some(key), None, error)
+}
+
+fn map_invalid_input(error: &InvalidInput) -> StorageError {
+    // The SDK message is free text. Keep only the operation; no request was
+    // sent, so there is no service diagnostic to preserve.
+    StorageError::Permanent {
+        message: format!(
+            "OSS rejected the request locally; nothing was sent (operation={:?})",
+            error.operation
+        ),
+    }
+}
+
+/// Render only diagnostic values safe to persist in ObjPort's manifest.
+fn sanitized_sdk_detail(error: &SdkError) -> String {
+    match error {
+        SdkError::InvalidInput(error) => format!("operation={:?}", error.operation),
+        SdkError::OutcomeUnknown(error) => outcome_detail(error),
+        SdkError::Service(error) => service_detail(error),
+    }
+}
+
+fn map_outcome_unknown(error: &OutcomeUnknown) -> StorageError {
+    StorageError::Transient {
+        message: outcome_detail(error),
+    }
+}
+
+fn outcome_detail(error: &OutcomeUnknown) -> String {
+    // Even structured IDs and EC may contain arbitrary service/proxy text.
+    format!(
+        "OSS outcome unknown for {} during {} (http={:?}, may_have_applied={})",
+        error.operation, error.phase, error.http_status, error.may_have_applied,
+    )
+}
+
+fn map_service_error(
+    key: Option<&ObjectKey>,
+    upload_id: Option<&str>,
+    error: &ServiceError,
+) -> StorageError {
+    let detail = service_detail(error);
+    let status = error.http_status;
+
+    if status == 409 && error.is_code("FileAlreadyExists") {
+        return match key {
+            Some(key) => StorageError::AlreadyExists {
+                key: key.to_string(),
+            },
+            None => StorageError::Conflict { message: detail },
+        };
+    }
+
+    if status == 404 {
+        return match error.code.as_deref() {
+            Some("NoSuchKey") => match key {
+                Some(key) => StorageError::MissingObject {
+                    key: key.to_string(),
+                },
+                None => StorageError::Permanent {
+                    message: format!("OSS reported NoSuchKey without an object key: {detail}"),
+                },
+            },
+            Some("NoSuchUpload") => match upload_id {
+                Some(upload_id) => StorageError::MissingUpload {
+                    upload_id: upload_id.to_owned(),
+                },
+                None => StorageError::Permanent {
+                    message: format!(
+                        "OSS reported NoSuchUpload for a request with no upload id: {detail}"
+                    ),
+                },
+            },
+            _ => StorageError::Permanent {
+                message: format!(
+                    "OSS returned an unclassified 404; refusing to treat it as missing: {detail}"
+                ),
+            },
+        };
+    }
+
+    if status == 409 {
+        return StorageError::Conflict { message: detail };
+    }
+    if status == 412 || status == 304 {
+        return StorageError::Conflict { message: detail };
+    }
+    if status == 403 {
+        return StorageError::Permanent { message: detail };
+    }
+    if status == 408 || status == 429 || (500..=599).contains(&status) {
+        return StorageError::Transient { message: detail };
+    }
+    if (200..=299).contains(&status) {
+        // OSS can return HTTP 200 with an <Error> document, especially on
+        // CompleteMultipartUpload. Never treat that as success or as a definite
+        // rejection; reconcile with HEAD.
+        return StorageError::Transient {
+            message: format!("OSS returned an error document with HTTP {status}: {detail}"),
+        };
+    }
+    StorageError::Permanent { message: detail }
+}
+
+fn service_detail(error: &ServiceError) -> String {
+    // Service/proxy strings are untrusted, including identifiers and codes.
+    // Compare exact known codes and render the matching static literal only.
+    let mut detail = format!("HTTP {}", error.http_status);
+    if let Some(code) = [
+        "AccessDenied",
+        "FileAlreadyExists",
+        "FileImmutable",
+        "InternalError",
+        "InvalidDigest",
+        "NoSuchBucket",
+        "NoSuchKey",
+        "NoSuchUpload",
+        "PreconditionFailed",
+    ]
+    .into_iter()
+    .find(|code| error.is_code(code))
+    {
+        detail.push_str(&format!(", code={code}"));
+    }
+    if error.may_have_applied {
+        detail.push_str(", the mutation may have been applied");
+    }
+    detail
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oss_native_sdk::InvalidInput;
+
+    fn object_key() -> ObjectKey {
+        ObjectKey::new("library/raw/a.NEF").unwrap()
+    }
+
+    fn service(status: u16, code: Option<&str>) -> SdkError {
+        SdkError::Service(Box::new(ServiceError {
+            http_status: status,
+            code: code.map(str::to_owned),
+            message: Some("synthetic".into()),
+            request_id: Some("request-1".into()),
+            host_id: Some("host-1".into()),
+            ec: Some("ec-1".into()),
+            recommend_doc: None,
+            server_time_ms: None,
+            may_have_applied: status == 408 || status >= 500,
+        }))
+    }
+
+    #[test]
+    fn no_such_key_maps_missing_object_only_for_documented_404() {
+        let error = map_error(Some(&object_key()), None, service(404, Some("NoSuchKey")));
+        assert!(matches!(error, StorageError::MissingObject { .. }));
+
+        let error = map_error(Some(&object_key()), None, service(403, Some("NoSuchKey")));
+        assert!(matches!(error, StorageError::Permanent { .. }));
+    }
+
+    #[test]
+    fn no_such_upload_maps_missing_upload_only_for_multipart_context() {
+        let key = object_key();
+        let error = map_error(
+            Some(&key),
+            Some("upload-1"),
+            service(404, Some("NoSuchUpload")),
+        );
+        assert!(matches!(
+            error,
+            StorageError::MissingUpload { upload_id } if upload_id == "upload-1"
+        ));
+
+        let error = map_error(Some(&key), None, service(404, Some("NoSuchUpload")));
+        assert!(matches!(error, StorageError::Permanent { .. }));
+
+        let error = map_error(
+            Some(&key),
+            Some("upload-1"),
+            service(404, Some("NoSuchKey")),
+        );
+        assert!(matches!(error, StorageError::MissingObject { .. }));
+    }
+
+    #[test]
+    fn head_404_without_a_body_code_is_missing_object() {
+        let error = map_head_error(&object_key(), service(404, None));
+        assert!(matches!(error, StorageError::MissingObject { .. }));
+
+        let error = map_head_error(&object_key(), service(404, Some("NoSuchKey")));
+        assert!(matches!(error, StorageError::MissingObject { .. }));
+
+        let error = map_head_error(&object_key(), service(404, Some("NoSuchBucket")));
+        assert!(matches!(error, StorageError::Permanent { .. }));
+
+        let error = map_head_error(&object_key(), service(404, Some("NoSuchUpload")));
+        assert!(matches!(error, StorageError::Permanent { .. }));
+        assert!(!error.is_missing_object());
+    }
+
+    #[test]
+    fn unclassified_404_is_never_missing() {
+        let error = map_error(Some(&object_key()), Some("upload-1"), service(404, None));
+        assert!(matches!(error, StorageError::Permanent { .. }));
+        assert!(!error.is_missing_object());
+    }
+
+    #[test]
+    fn conflict_and_condition_codes_are_not_success() {
+        let error = map_error(
+            Some(&object_key()),
+            Some("upload-1"),
+            service(409, Some("FileAlreadyExists")),
+        );
+        assert!(matches!(error, StorageError::AlreadyExists { .. }));
+
+        let error = map_error(
+            Some(&object_key()),
+            Some("upload-1"),
+            service(409, Some("FileImmutable")),
+        );
+        assert!(matches!(error, StorageError::Conflict { .. }));
+
+        let error = map_error(
+            Some(&object_key()),
+            Some("upload-1"),
+            service(412, Some("PreconditionFailed")),
+        );
+        assert!(matches!(error, StorageError::Conflict { .. }));
+    }
+
+    #[test]
+    fn server_errors_and_ambiguity_are_transient() {
+        let error = map_error(
+            Some(&object_key()),
+            Some("upload-1"),
+            service(500, Some("InternalError")),
+        );
+        assert!(error.is_transient());
+
+        let error = SdkError::Service(Box::new(ServiceError {
+            http_status: 200,
+            code: Some("InternalError".into()),
+            message: Some("still committing".into()),
+            request_id: None,
+            host_id: None,
+            ec: None,
+            recommend_doc: None,
+            server_time_ms: None,
+            may_have_applied: true,
+        }));
+        let mapped = map_error(Some(&object_key()), Some("upload-1"), error);
+        assert!(mapped.is_transient());
+    }
+
+    #[test]
+    fn initiate_5xx_is_terminal() {
+        let key = object_key();
+        let mapped = map_initiate_error(&key, service(500, Some("InternalError")));
+        assert!(matches!(mapped, StorageError::Permanent { .. }));
+    }
+
+    #[test]
+    fn invalid_input_is_permanent_and_sent_nowhere() {
+        let error = SdkError::InvalidInput(InvalidInput {
+            operation: Some(oss_native_sdk::Operation::UploadPart),
+            message: "part number out of range".into(),
+        });
+        let mapped = map_error(Some(&object_key()), Some("upload-1"), error);
+        assert!(matches!(mapped, StorageError::Permanent { .. }));
+    }
+
+    #[test]
+    fn known_service_code_is_retained() {
+        let error = map_error(
+            Some(&object_key()),
+            None,
+            service(403, Some("AccessDenied")),
+        );
+        let text = error.to_string();
+        assert!(text.contains("HTTP 403"));
+        assert!(text.contains("code=AccessDenied"));
+    }
+
+    #[test]
+    fn service_error_drops_arbitrary_diagnostic_values() {
+        let error = SdkError::Service(Box::new(ServiceError {
+            http_status: 403,
+            code: Some("SyntheticOpaqueToken".into()),
+            message: Some("Authorization: Bearer synthetic-bearer".into()),
+            request_id: Some("Cookie: session=synthetic-session".into()),
+            host_id: Some("https://proxy.example.test/?Signature=synthetic-signature".into()),
+            ec: Some("synthetic-key-fragment".into()),
+            recommend_doc: None,
+            server_time_ms: None,
+            may_have_applied: false,
+        }));
+        let mapped = map_error(Some(&object_key()), None, error);
+        assert!(matches!(mapped, StorageError::Permanent { .. }));
+        let text = mapped.to_string();
+        assert!(text.contains("HTTP 403"));
+        for secret in [
+            "SyntheticOpaqueToken",
+            "synthetic-bearer",
+            "synthetic-session",
+            "synthetic-signature",
+            "synthetic-key-fragment",
+        ] {
+            assert!(!text.contains(secret), "message leaked {secret}: {text}");
+        }
+    }
+
+    #[test]
+    fn initiate_ambiguous_error_does_not_echo_sdk_text() {
+        // The SDK has no public constructor for OutcomeUnknown; this service
+        // path is ambiguous for a 5xx and exercises the same sanitization.
+        let key = object_key();
+        let error = SdkError::Service(Box::new(ServiceError {
+            http_status: 500,
+            code: Some("InternalError".into()),
+            message: Some(
+                "reflected https://proxy.example/callback?Signature=sig Cookie: session=sess"
+                    .into(),
+            ),
+            request_id: Some("init-req".into()),
+            host_id: Some("init-host".into()),
+            ec: Some("0026-00000003".into()),
+            recommend_doc: None,
+            server_time_ms: None,
+            may_have_applied: true,
+        }));
+        let text = map_initiate_error(&key, error).to_string();
+        assert!(text.contains("InitiateMultipartUpload"));
+        assert!(text.contains("InternalError"));
+        assert!(!text.contains("init-req"));
+        assert!(!text.contains("init-host"));
+        assert!(!text.contains("0026-00000003"));
+        assert!(!text.contains("still committing"));
+        assert!(!text.contains("https://"));
+        assert!(!text.contains("Signature"));
+        assert!(!text.contains("Cookie"));
+        assert!(!text.contains("session"));
+    }
+
+    #[test]
+    fn invalid_input_error_does_not_echo_sdk_message() {
+        let error = SdkError::InvalidInput(InvalidInput {
+            operation: Some(oss_native_sdk::Operation::UploadPart),
+            message: "part number out of range; secret=do-not-log".into(),
+        });
+        let text = map_error(Some(&object_key()), Some("upload-1"), error).to_string();
+        assert!(text.contains("UploadPart"));
+        assert!(!text.contains("secret="));
+        assert!(!text.contains("do-not-log"));
+    }
+}

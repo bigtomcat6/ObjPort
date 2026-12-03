@@ -1,0 +1,5 @@
+# Local-only third-party official snapshots; not part of the public repo.
+/docs/aliyun-oss-api/
+
+# Cargo build output at the workspace root and in nested crates.
+target/

@@ -1,0 +1,784 @@
+mod support;
+
+use std::time::Duration;
+
+use objport_core::{Checksum, ErrorKind, ObjectStatus, StorageClass, TransitionReason};
+use support::{pattern, Harness};
+
+fn multi_part_harness(files: &[(&str, &[u8])]) -> Harness {
+    Harness::with(files, |config, _| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 2;
+        config.max_buffer_bytes = 4 * 1024 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+        config.retry_max_delay = Duration::from_millis(2);
+        config.max_retries = 2;
+    })
+}
+
+#[tokio::test]
+async fn upload_verifies_sha_and_part_checksums() {
+    let bytes = pattern(300 * 1024);
+    let harness = multi_part_harness(&[("a.NEF", &bytes)]);
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert_eq!(keys.len(), 1);
+
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(report.storage_class, Some(StorageClass::Standard));
+    assert_eq!(report.parts_total, 3);
+    assert_eq!(report.parts_uploaded, 3);
+    assert!(report.transition.is_none());
+
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Verified);
+    assert_eq!(snapshot.parts_uploaded, 3);
+    assert_eq!(snapshot.parts_total, 3);
+    assert_eq!(snapshot.sha256, Some(Checksum::sha256(&bytes)));
+
+    let remote = harness.fake.object(keys[0].as_str()).unwrap();
+    assert_eq!(remote.data, bytes);
+    assert_eq!(remote.class, StorageClass::Standard);
+    assert_eq!(remote.metadata.sha256, Checksum::sha256(&bytes));
+    assert_eq!(
+        remote.metadata.attempt_token,
+        snapshot.attempt_token.unwrap()
+    );
+    assert!(remote.identity.usable());
+    assert_eq!(harness.fake.counts().complete, 1);
+    assert!(
+        harness.fake.counts().list >= 2,
+        "three parts must be reconciled across paginated ListParts pages"
+    );
+    assert_eq!(harness.fake.counts().prepare, 1);
+}
+
+#[tokio::test]
+async fn missing_part_checksum_is_not_success() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.omit_part_checksum_for = Some(1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Integrity);
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_ne!(snapshot.status, ObjectStatus::Verified);
+    assert!(snapshot.last_error.is_some());
+}
+
+#[tokio::test]
+async fn pause_during_parts_keeps_receipts_and_resumes() {
+    let bytes = pattern(500 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 1;
+        config.max_buffer_bytes = 2 * 1024 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.part_delay = Duration::from_millis(15);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let worker = {
+        let engine = &harness.engine;
+        let key = keys[0].clone();
+        async move { engine.upload_key(&key).await }
+    };
+    let pause = async {
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        harness.engine.pause_uploads();
+    };
+    let (report, ()) = tokio::join!(worker, pause);
+    let report = report.unwrap();
+    assert_eq!(report.status, ObjectStatus::Paused);
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    let uploaded_before = snapshot.parts_uploaded;
+    assert!(
+        uploaded_before > 0,
+        "at least one part should be checkpointed"
+    );
+    assert!(uploaded_before < snapshot.parts_total);
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+
+    harness.engine.resume_uploads();
+    harness
+        .fake
+        .configure(|fake| fake.part_delay = Duration::ZERO);
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().initiate, 1);
+    assert_eq!(harness.fake.counts().complete, 1);
+    for number in 1..=uploaded_before {
+        assert_eq!(
+            harness.fake.part_upload_count(number),
+            1,
+            "part {number} was already durable before pause"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pause_during_final_list_parts_prevents_complete_dispatch() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 1;
+        config.max_buffer_bytes = 2 * 1024 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.list_delay_when_parts_present = Some(Duration::from_millis(200));
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let worker = {
+        let engine = &harness.engine;
+        let key = keys[0].clone();
+        async move { engine.upload_key(&key).await }
+    };
+    let pause = async {
+        // The second ListParts call is verify_remote_parts after all uploads.
+        loop {
+            if harness.fake.counts().list >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        harness.engine.pause_uploads();
+    };
+    let (report, ()) = tokio::join!(worker, pause);
+    let report = report.unwrap();
+    assert_eq!(report.status, ObjectStatus::Paused);
+    assert_eq!(
+        harness.fake.counts().complete,
+        0,
+        "pausing during the final ListParts must not dispatch Complete"
+    );
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+
+    harness.engine.resume_uploads();
+    harness
+        .fake
+        .configure(|fake| fake.list_delay_when_parts_present = None);
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().complete, 1);
+    for number in 1..=3 {
+        assert_eq!(
+            harness.fake.part_upload_count(number),
+            1,
+            "the paused upload must keep its durable part receipts"
+        );
+    }
+}
+
+#[tokio::test]
+async fn pause_during_pre_complete_head_prevents_complete_dispatch() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 1;
+        config.max_buffer_bytes = 2 * 1024 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.head_delay_when_missing = Some(Duration::from_millis(200));
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let worker = {
+        let engine = &harness.engine;
+        let key = keys[0].clone();
+        async move { engine.upload_key(&key).await }
+    };
+    let pause = async {
+        loop {
+            if harness.fake.counts().head >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        harness.engine.pause_uploads();
+    };
+    let (report, ()) = tokio::join!(worker, pause);
+    let report = report.unwrap();
+    assert_eq!(report.status, ObjectStatus::Paused);
+    assert_eq!(
+        harness.fake.counts().complete,
+        0,
+        "pausing during the pre-complete HEAD must not dispatch Complete"
+    );
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+
+    harness.engine.resume_uploads();
+    harness
+        .fake
+        .configure(|fake| fake.head_delay_when_missing = None);
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().complete, 1);
+    assert_eq!(harness.fake.counts().initiate, 1);
+}
+
+#[tokio::test]
+async fn transient_part_failures_are_retried_within_the_bound() {
+    let bytes = pattern(280 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 2;
+        config.retry_base_delay = Duration::from_millis(1);
+        config.retry_max_delay = Duration::from_millis(2);
+        fake.fail_part.insert(2, 1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.part_upload_count(2), 2);
+}
+
+#[tokio::test]
+async fn interrupted_upload_resumes_same_attempt_and_reuses_parts() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let first = harness.engine.upload_key(&keys[0]).await;
+    assert!(first.is_err());
+    let upload_id = harness.fake.upload_id_for_key(keys[0].as_str()).unwrap();
+    assert_eq!(harness.fake.part_upload_count(1), 1);
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Uploading);
+    assert_eq!(snapshot.upload_id.as_deref(), Some(upload_id.as_str()));
+
+    harness.fake.configure(|fake| {
+        fake.fail_part.clear();
+    });
+    let second = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(second.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.part_upload_count(1), 1);
+    assert_eq!(harness.fake.counts().initiate, 1);
+    assert_eq!(harness.fake.counts().complete, 1);
+}
+
+#[tokio::test]
+async fn ambiguous_complete_is_reconciled_by_head_without_replay() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.complete_commit_then_fail = true;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Ambiguous);
+    assert_eq!(harness.fake.counts().complete, 1);
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::CompleteUncertain);
+
+    let snapshot = harness.engine.reconcile(&keys[0]).await.unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().complete, 1);
+}
+
+#[tokio::test]
+async fn explicit_missing_after_ambiguous_complete_allows_resume() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.complete_fail_before_commit = 1;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Ambiguous);
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+
+    let snapshot = harness.engine.reconcile(&keys[0]).await.unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Uploading);
+    let snapshot = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().complete, 2);
+}
+
+#[tokio::test]
+async fn foreign_object_after_ambiguous_complete_fails_closed() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.complete_commit_then_fail = true;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Ambiguous);
+
+    let mut metadata = harness.fake.object(keys[0].as_str()).unwrap().metadata;
+    metadata.attempt_token = "foreign-attempt-token".into();
+    harness.fake.force_metadata(keys[0].as_str(), metadata);
+    let error = harness.engine.reconcile(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Ambiguous);
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::CompleteUncertain);
+}
+
+#[tokio::test]
+async fn post_complete_crc_mismatch_preserves_uncertainty_and_ownership() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.head_crc_mismatch = true;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(
+        error.kind(),
+        ErrorKind::Ambiguous,
+        "a committed Complete whose post-HEAD cannot verify is ambiguous, not a terminal failure"
+    );
+    assert_eq!(harness.fake.counts().complete, 1);
+
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::CompleteUncertain);
+    assert_eq!(
+        snapshot.storage_class, None,
+        "no verification evidence means the object is not stored as verified/archived"
+    );
+    let token = snapshot.attempt_token.clone().unwrap();
+
+    // Restart must not be able to discard the ownership token of an
+    // unresolved completion.
+    let error = harness.engine.restart_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Manifest);
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::CompleteUncertain);
+    assert_eq!(snapshot.attempt_token.as_deref(), Some(token.as_str()));
+
+    // A repeated upload may retry reconciliation but must not replace the
+    // ambiguous record with an ordinary failure.
+    let _ = harness.engine.upload_key(&keys[0]).await;
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::CompleteUncertain);
+    assert_eq!(snapshot.attempt_token.as_deref(), Some(token.as_str()));
+
+    // When HEAD can verify again, the same attempt resolves without a second
+    // Complete request.
+    harness
+        .fake
+        .configure(|fake| fake.head_crc_mismatch = false);
+    let snapshot = harness.engine.reconcile(&keys[0]).await.unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Verified);
+    assert_eq!(snapshot.storage_class, Some(StorageClass::Standard));
+    assert_eq!(snapshot.attempt_token.as_deref(), Some(token.as_str()));
+    assert_eq!(harness.fake.counts().complete, 1);
+}
+
+#[tokio::test]
+async fn direct_deep_cold_archive_upload_is_supported() {
+    let bytes = pattern(2048);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
+        config.upload_class = StorageClass::DeepColdArchive;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(report.storage_class, Some(StorageClass::DeepColdArchive));
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().class,
+        StorageClass::DeepColdArchive
+    );
+    assert_eq!(harness.fake.counts().copy, 0);
+}
+
+#[tokio::test]
+async fn pause_and_resume_are_checkpointed() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
+        config.retry_base_delay = Duration::from_millis(1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    harness.engine.pause_uploads();
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Paused);
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+
+    harness.engine.resume_uploads();
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+}
+
+#[tokio::test]
+async fn abort_only_applies_to_incomplete_uploads() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert!(harness.engine.upload_key(&keys[0]).await.is_err());
+    assert!(harness.engine.abort_key(&keys[0]).await.unwrap());
+    assert_eq!(harness.fake.counts().abort, 1);
+    assert_eq!(
+        harness
+            .engine
+            .snapshot_key(&keys[0])
+            .unwrap()
+            .unwrap()
+            .status,
+        ObjectStatus::Aborted
+    );
+
+    harness.fake.configure(|fake| fake.fail_part.clear());
+    let verified = {
+        let clean = Harness::with(&[("b.NEF", &bytes)], |config, _| {
+            config.part_size = 128 * 1024;
+        });
+        let key = clean.scan(&["nef"], "library/raw")[0].clone();
+        clean.engine.upload_key(&key).await.unwrap();
+        let error = clean.engine.abort_key(&key).await.unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Manifest);
+        assert_eq!(clean.fake.counts().abort, 0);
+        true
+    };
+    assert!(verified);
+}
+
+#[tokio::test]
+async fn stale_source_stops_resume_without_completing() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert!(harness.engine.upload_key(&keys[0]).await.is_err());
+    support::write(&harness.root, "a.NEF", &pattern(301 * 1024));
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Manifest | ErrorKind::InvalidInput
+    ));
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+    assert_eq!(harness.fake.counts().complete, 0);
+}
+
+#[tokio::test]
+async fn extra_remote_part_fails_closed() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert!(harness.engine.upload_key(&keys[0]).await.is_err());
+    let upload_id = harness.fake.upload_id_for_key(keys[0].as_str()).unwrap();
+    harness.fake.inject_extra_part(&upload_id, 99, b"foreign");
+    harness.fake.configure(|fake| fake.fail_part.clear());
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        ErrorKind::Manifest | ErrorKind::Storage
+    ));
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+}
+
+#[tokio::test]
+async fn auto_transition_uses_the_same_verified_workflow() {
+    let bytes = pattern(2048);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
+        config.auto_transition = Some(StorageClass::Archive);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Archived);
+    let transition = report.transition.unwrap();
+    assert_eq!(
+        transition.outcome,
+        objport_core::TransitionOutcome::Archived
+    );
+    assert_eq!(harness.fake.counts().copy, 1);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().class,
+        StorageClass::Archive
+    );
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Archived);
+    assert_eq!(snapshot.crc_after_copy, Some(true));
+}
+
+#[tokio::test]
+async fn oversized_transition_keeps_standard_without_retry_loop() {
+    let bytes = pattern(4096);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.auto_transition = Some(StorageClass::DeepColdArchive);
+        fake.transition_max_bytes = Some(1024);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::TransitionNotEligible);
+    assert_eq!(harness.fake.counts().copy, 0);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().class,
+        StorageClass::Standard
+    );
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.transition_reason, Some(TransitionReason::Oversize));
+
+    let again = harness
+        .engine
+        .transition_key(&keys[0], StorageClass::DeepColdArchive)
+        .await
+        .unwrap();
+    assert_eq!(
+        again.outcome,
+        objport_core::TransitionOutcome::NotEligible(TransitionReason::Oversize)
+    );
+    assert_eq!(harness.fake.counts().copy, 0);
+}
+
+#[tokio::test]
+async fn manifest_is_durable_and_process_locked() {
+    let bytes = pattern(512);
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("source");
+    std::fs::create_dir_all(&root).unwrap();
+    support::write(&root, "a.NEF", &bytes);
+    let fake = std::sync::Arc::new(support::FakeStorage::new());
+    let storage: objport_core::StorageHandle = fake.clone();
+    let db = temp.path().join("manifest.sqlite");
+    let engine =
+        objport_core::Engine::open(storage, &db, objport_core::EngineConfig::default()).unwrap();
+    let planner = objport_core::ScanPlanner::new(["nef"]).unwrap();
+    let keys = engine.scan(&planner, &root, "library/raw").unwrap().keys;
+    engine.upload_key(&keys[0]).await.unwrap();
+    let second = objport_core::Engine::open(
+        std::sync::Arc::new(support::FakeStorage::new()),
+        &db,
+        objport_core::EngineConfig::default(),
+    );
+    assert!(matches!(second, Err(ref error) if error.kind() == ErrorKind::Locked));
+    drop(engine);
+
+    let reopened = objport_core::Engine::open(
+        std::sync::Arc::new(support::FakeStorage::new()),
+        &db,
+        objport_core::EngineConfig::default(),
+    )
+    .unwrap();
+    let snapshot = reopened.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Verified);
+}
+
+#[tokio::test]
+async fn pre_existing_foreign_object_blocks_init_and_is_not_modified() {
+    let bytes = pattern(4096);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
+        config.retry_base_delay = Duration::from_millis(1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    harness.fake.inject_completed_object(
+        &keys[0],
+        "foreign-attempt-token",
+        b"foreign",
+        StorageClass::Standard,
+    );
+
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Manifest);
+    assert_eq!(harness.fake.counts().initiate, 0);
+    assert_eq!(harness.fake.counts().complete, 0);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().data,
+        b"foreign".to_vec()
+    );
+    assert_eq!(
+        harness
+            .engine
+            .snapshot_key(&keys[0])
+            .unwrap()
+            .unwrap()
+            .status,
+        ObjectStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn owned_remote_object_before_complete_is_verified_without_replay() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert!(harness.engine.upload_key(&keys[0]).await.is_err());
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    let token = snapshot.attempt_token.unwrap();
+    harness
+        .fake
+        .inject_completed_object(&keys[0], &token, &bytes, StorageClass::Standard);
+    harness.fake.configure(|fake| fake.fail_part.clear());
+
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().complete, 0);
+    assert_eq!(harness.fake.counts().initiate, 1);
+}
+
+#[tokio::test]
+async fn remote_part_token_drift_is_reuploaded_not_adopted() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert!(harness.engine.upload_key(&keys[0]).await.is_err());
+    let upload_id = harness.fake.upload_id_for_key(keys[0].as_str()).unwrap();
+    let tampered = pattern(128 * 1024);
+    harness.fake.set_upload_part_data(&upload_id, 1, &tampered);
+    harness.fake.configure(|fake| fake.fail_part.clear());
+
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.part_upload_count(1), 2);
+    assert_eq!(harness.fake.counts().complete, 1);
+    assert_eq!(harness.fake.object(keys[0].as_str()).unwrap().data, bytes);
+}
+
+#[tokio::test]
+async fn stale_content_with_restored_mtime_blocks_complete() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.complete_fail_before_commit = 1;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Ambiguous);
+    let snapshot = harness.engine.reconcile(&keys[0]).await.unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Uploading);
+    let path = harness.root.join("a.NEF");
+    let metadata = std::fs::metadata(&path).unwrap();
+    let mtime = filetime::FileTime::from_last_modification_time(&metadata);
+    let mut replacement = bytes.clone();
+    replacement[0] ^= 0xff;
+    std::fs::write(&path, &replacement).unwrap();
+    filetime::set_file_mtime(&path, mtime).unwrap();
+
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Manifest);
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+    assert_eq!(harness.fake.counts().complete, 1);
+    assert_eq!(
+        harness
+            .engine
+            .snapshot_key(&keys[0])
+            .unwrap()
+            .unwrap()
+            .status,
+        ObjectStatus::Failed
+    );
+}
+
+#[tokio::test]
+async fn failed_integrity_requires_explicit_restart_then_verifies() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.omit_part_checksum_for = Some(1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Integrity);
+    let before = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(before.status, ObjectStatus::Failed);
+    assert_eq!(before.parts_uploaded, 0);
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Manifest);
+    assert_eq!(
+        harness.fake.counts().initiate,
+        1,
+        "failed uploads must not retry implicitly"
+    );
+
+    harness
+        .fake
+        .configure(|fake| fake.omit_part_checksum_for = None);
+    assert!(harness.engine.restart_key(&keys[0]).await.unwrap());
+    let pending = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(pending.status, ObjectStatus::Pending);
+    assert_eq!(pending.attempt_token, None);
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().initiate, 2);
+}
+
+#[tokio::test]
+async fn abort_then_explicit_restart_starts_a_fresh_attempt() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_retries = 0;
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.fail_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    assert!(harness.engine.upload_key(&keys[0]).await.is_err());
+    let old_token = harness
+        .engine
+        .snapshot_key(&keys[0])
+        .unwrap()
+        .unwrap()
+        .attempt_token
+        .unwrap();
+    assert!(harness.engine.abort_key(&keys[0]).await.unwrap());
+    let aborted = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(aborted.status, ObjectStatus::Aborted);
+    assert!(harness.engine.restart_key(&keys[0]).await.unwrap());
+    harness.fake.configure(|fake| fake.fail_part.clear());
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    let new_token = harness
+        .engine
+        .snapshot_key(&keys[0])
+        .unwrap()
+        .unwrap()
+        .attempt_token
+        .unwrap();
+    assert_ne!(old_token, new_token);
+    assert_eq!(harness.fake.counts().initiate, 2);
+    assert_eq!(harness.fake.counts().abort, 1);
+}
+
+#[tokio::test]
+async fn upload_events_are_observable_through_the_integrator_channel() {
+    use objport_core::Event;
+
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
+        config.part_size = 128 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+    });
+    let mut events = harness.engine.subscribe();
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+
+    let mut saw_started = false;
+    let mut saw_part = false;
+    let mut saw_verified = false;
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::UploadStarted { key, .. } if key == keys[0] => saw_started = true,
+            Event::PartUploaded { key, .. } if key == keys[0] => saw_part = true,
+            Event::ObjectVerified { key, .. } if key == keys[0] => saw_verified = true,
+            _ => {}
+        }
+    }
+    assert!(saw_started);
+    assert!(saw_part);
+    assert!(saw_verified);
+}
