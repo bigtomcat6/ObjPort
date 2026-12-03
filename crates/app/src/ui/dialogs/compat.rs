@@ -24,7 +24,7 @@ use gpui_component::{
 };
 
 use crate::i18n::{tr, Locale};
-use crate::ui::dialogs::common::{choice_card, DialogColors};
+use crate::ui::dialogs::common::{choice_card, framed_dialog_body, DialogColors};
 
 /// One field-level validation message supplied by the shell.
 pub struct DialogFieldIssue {
@@ -229,33 +229,31 @@ pub fn connection_dialog(
         ),
     );
 
-    body.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .pt_2()
-            .child(
-                Button::new("connection-cancel")
-                    .label(tr(locale, "dialog.cancel"))
-                    .on_click({
-                        let callback = on_event.clone();
-                        move |_, _, _| callback(ConnectionDialogEvent::Cancel)
-                    }),
-            )
-            .child(
-                Button::new("connection-save")
-                    .label(tr(locale, "connection.save"))
-                    .primary()
-                    .disabled(!state.save_enabled)
-                    .on_click({
-                        let callback = on_event.clone();
-                        move |_, _, _| callback(ConnectionDialogEvent::Save)
-                    }),
-            ),
-    )
-    .into_any_element()
+    let actions = div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .pt_2()
+        .child(
+            Button::new("connection-cancel")
+                .label(tr(locale, "dialog.cancel"))
+                .on_click({
+                    let callback = on_event.clone();
+                    move |_, _, _| callback(ConnectionDialogEvent::Cancel)
+                }),
+        )
+        .child(
+            Button::new("connection-save")
+                .label(tr(locale, "connection.save"))
+                .primary()
+                .disabled(!state.save_enabled)
+                .on_click({
+                    let callback = on_event.clone();
+                    move |_, _, _| callback(ConnectionDialogEvent::Save)
+                }),
+        );
+    framed_dialog_body(body.into_any_element(), actions.into_any_element())
 }
 
 pub struct UploadGroupRow {
@@ -508,31 +506,29 @@ pub fn upload_dialog(
             .text_color(colors.muted)
             .child(state.estimate.clone()),
     );
-    body.child(
-        div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .pt_2()
-            .child(
-                Button::new("upload-cancel")
-                    .label(tr(locale, "dialog.cancel"))
-                    .on_click({
-                        let callback = on_event.clone();
-                        move |_, _, _| callback(UploadDialogEvent::Cancel)
-                    }),
-            )
-            .child(
-                Button::new("upload-start")
-                    .label(state.primary_label.clone())
-                    .primary()
-                    .disabled(!state.primary_enabled)
-                    .on_click({
-                        let callback = on_event.clone();
-                        move |_, _, _| callback(UploadDialogEvent::Start)
-                    }),
-            ),
-    )
-    .into_any_element()
+    let actions = div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .pt_2()
+        .child(
+            Button::new("upload-cancel")
+                .label(tr(locale, "dialog.cancel"))
+                .on_click({
+                    let callback = on_event.clone();
+                    move |_, _, _| callback(UploadDialogEvent::Cancel)
+                }),
+        )
+        .child(
+            Button::new("upload-start")
+                .label(state.primary_label.clone())
+                .primary()
+                .disabled(!state.primary_enabled)
+                .on_click({
+                    let callback = on_event.clone();
+                    move |_, _, _| callback(UploadDialogEvent::Start)
+                }),
+        );
+    framed_dialog_body(body.into_any_element(), actions.into_any_element())
 }

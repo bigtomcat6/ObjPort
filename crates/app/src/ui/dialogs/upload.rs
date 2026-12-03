@@ -11,8 +11,8 @@ use std::path::PathBuf;
 
 use async_channel::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, App, Context, IntoElement, ParentElement, PathPromptOptions, Render,
-    SharedString, Task, Window,
+    div, prelude::*, px, AnyElement, App, Context, Entity, IntoElement, ParentElement,
+    PathPromptOptions, Render, SharedString, Task, Window,
 };
 use gpui_component::{
     button::Button, radio::Radio, v_flex, Disableable, StyledExt as _, WindowExt as _,
@@ -26,7 +26,7 @@ use crate::jobs::{scan_local, DuplicatePolicy, LocalScanRequest, LocalScanResult
 use crate::scan::ScannedFile;
 use crate::ui::dialogs::common::{
     action_row, choice_card, class_label, note, present_dialog, section, summary_row, warning,
-    DialogColors, DialogEntity, WIDE_DIALOG_WIDTH,
+    DialogColors, WIDE_DIALOG_WIDTH,
 };
 use crate::ui::dialogs::state::{
     available_write_modes, fill, scanned_files, selectable_classes, upload_can_submit,
@@ -284,8 +284,6 @@ impl Render for UploadDialog {
             lifecycle.unwrap_or(UploadLifecycle::Standard),
         );
         let part_problem = upload_part_problem(&files, self.part_size_bytes);
-        let can_submit = !self.scanning
-            && upload_can_submit(self.selection.as_ref(), lifecycle, self.part_size_bytes);
 
         let mut body = v_flex().gap_4();
         body = body.child(
@@ -708,30 +706,9 @@ impl Render for UploadDialog {
             ));
         }
 
-        body.child(action_row(
-            locale,
-            "upload",
-            "upload.start",
-            can_submit,
-            false,
-            Vec::new(),
-            {
-                let view = cx.entity().clone();
-                move |_, window, cx| {
-                    view.update(cx, |this, cx| this.cancel(cx));
-                    window.close_dialog(cx);
-                }
-            },
-            {
-                let view = cx.entity().clone();
-                move |_, window, cx| {
-                    let submitted = view.update(cx, |this, cx| this.submit(cx));
-                    if submitted {
-                        window.close_dialog(cx);
-                    }
-                }
-            },
-        ))
+        // The action row lives in the dialog footer (see `DialogEntity`), so it
+        // stays visible while the body above scrolls in a short window.
+        body
     }
 }
 
@@ -751,6 +728,47 @@ fn policy_label(policy: DuplicatePolicy) -> &'static str {
 }
 
 impl super::common::DialogEntity for UploadDialog {
+    fn has_pinned_footer(&self) -> bool {
+        true
+    }
+
+    fn footer(&self, view: Entity<Self>, _cx: &App) -> Option<AnyElement> {
+        let locale = self.locale;
+        let can_submit = !self.scanning
+            && upload_can_submit(
+                self.selection.as_ref(),
+                self.lifecycle(),
+                self.part_size_bytes,
+            );
+        Some(
+            action_row(
+                locale,
+                "upload",
+                "upload.start",
+                can_submit,
+                false,
+                Vec::new(),
+                {
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        view.update(cx, |this, cx| this.cancel(cx));
+                        window.close_dialog(cx);
+                    }
+                },
+                {
+                    let view = view.clone();
+                    move |_, window, cx| {
+                        let submitted = view.update(cx, |this, cx| this.submit(cx));
+                        if submitted {
+                            window.close_dialog(cx);
+                        }
+                    }
+                },
+            )
+            .into_any_element(),
+        )
+    }
+
     fn submit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.scanning {
             self.error = Some("upload.scanning");

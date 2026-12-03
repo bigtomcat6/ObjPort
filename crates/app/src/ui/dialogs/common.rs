@@ -5,8 +5,8 @@
 //! comes from the locale table through [`crate::i18n::tr`].
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Div, Entity, Hsla, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window,
+    div, prelude::*, px, AnyElement, App, Div, Entity, Hsla, IntoElement, ParentElement, Pixels,
+    Render, SharedString, Styled, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariants as _},
@@ -14,6 +14,7 @@ use gpui_component::{
     form::{field, v_form, Field},
     input::{Input, InputState},
     radio::Radio,
+    scroll::ScrollableElement as _,
     v_flex, ActiveTheme, Disableable, StyledExt as _, WindowExt as _,
 };
 
@@ -23,6 +24,70 @@ use crate::i18n::{tr, Locale};
 pub const WIDE_DIALOG_WIDTH: f32 = 760.0;
 pub const MEDIUM_DIALOG_WIDTH: f32 = 600.0;
 pub const NARROW_DIALOG_WIDTH: f32 = 540.0;
+
+/// Space kept free below a window-constrained dialog box.
+///
+/// `gpui_component::Dialog` places each layer at `viewport_height / 10` and
+/// offsets every stacked layer by 16 px without ever bounding the box itself,
+/// so a tall body grows past the window edge instead of scrolling. Capping the
+/// dialog at `viewport - top - gutter` keeps 32 px of bottom margin for a
+/// single layer and still leaves 16 px when one more layer (add 16 px) is
+/// stacked on top.
+const DIALOG_BOTTOM_GUTTER: f32 = 32.0;
+
+/// Floor for the computed dialog height so an unusually short viewport cannot
+/// produce a zero-height dialog. The shell's own minimum window is 960×640,
+/// which is far above this.
+const DIALOG_MIN_HEIGHT: f32 = 120.0;
+
+/// Cap for the self-hosted `compat` renderers, which receive no `Window` and
+/// therefore cannot measure the viewport. 560 px fits the 640 pt minimum shell
+/// window with a 40 px margin and keeps the pinned action row on screen.
+const COMPAT_DIALOG_MAX_HEIGHT: f32 = 560.0;
+
+/// The tallest a dialog box may be for the given viewport height.
+///
+/// `gpui_component::Dialog::render` positions the box at
+/// `viewport_height / 10` (its default `margin_top`) and leaves its height
+/// `auto`; taffy then sizes the box from its content, so the built-in
+/// `contents` region (`flex_1` + `overflow_hidden` + `overflow_y_scrollbar`)
+/// never receives a definite height and cannot scroll. Bounding the box with
+/// `max_h` makes taffy clamp the flex container first, which in turn gives the
+/// scroll region a definite height.
+fn dialog_max_height_for_viewport(viewport_height: f32) -> f32 {
+    let top_offset = viewport_height / 10.0;
+    (viewport_height - top_offset - DIALOG_BOTTOM_GUTTER).max(DIALOG_MIN_HEIGHT)
+}
+
+/// [`dialog_max_height_for_viewport`] against the live window.
+fn dialog_max_height(window: &Window) -> Pixels {
+    px(dialog_max_height_for_viewport(f32::from(
+        window.viewport_size().height,
+    )))
+}
+
+/// A self-hosted dialog body with a pinned action row.
+///
+/// The `compat` renderers are handed to a shell overlay rather than a
+/// `gpui_component::Dialog`, so they get the same fit by hand: the body
+/// scrolls inside [`COMPAT_DIALOG_MAX_HEIGHT`] and `actions` stays visible
+/// below it. The production dialogs use [`dialog_max_height`] plus
+/// [`DialogEntity::footer`] instead.
+pub(crate) fn framed_dialog_body(body: AnyElement, actions: AnyElement) -> AnyElement {
+    v_flex()
+        .gap_4()
+        .max_h(px(COMPAT_DIALOG_MAX_HEIGHT))
+        .child(
+            div()
+                .id("compat-dialog-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(div().overflow_y_scrollbar().child(body)),
+        )
+        .child(div().flex_shrink_0().child(actions))
+        .into_any_element()
+}
 
 /// A created text input with an optional initial value and mask.
 pub(crate) fn text_input(
@@ -321,9 +386,12 @@ pub(crate) fn class_label(locale: Locale, class: objport_core::StorageClass) -> 
     }
 }
 
-/// The in-body action row used by every dialog. The row lives inside the
-/// dialog body so its labels and enabled state re-render with the dialog
-/// entity; the dialog's own Enter/Escape handlers still call the same methods.
+/// The action row shared by every dialog. Dialogs that fit in a normal window
+/// render it at the end of the body; tall dialogs (upload, connection) return
+/// it from [`DialogEntity::footer`] so `gpui_component::Dialog` pins it below
+/// the scrolling body. Labels and enabled state are read from the dialog
+/// entity, so the row re-renders with the dialog; the dialog's own
+/// Enter/Escape handlers still call the same methods.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn action_row(
     locale: Locale,
@@ -335,7 +403,13 @@ pub(crate) fn action_row(
     on_cancel: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     on_primary: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Div {
-    let mut row = div().flex().items_center().justify_end().gap_2().pt_2();
+    let mut row = div()
+        .flex()
+        .items_center()
+        .justify_end()
+        .gap_2()
+        .pt_2()
+        .flex_shrink_0();
     for element in extra {
         row = row.child(element);
     }
@@ -363,14 +437,40 @@ pub(crate) fn action_row(
 /// The small lifecycle every dialog entity implements. `submit` sends the
 /// typed outcome exactly once and returns true when the dialog may close.
 /// `cancel` sends `Cancelled` only if no outcome was produced yet.
+///
+/// Every dialog owns an action row. Tall dialogs (upload, connection) pin that
+/// row in the dialog footer so it stays visible while the body scrolls; the
+/// rest keep it at the end of the body, where it is short enough to scroll
+/// into view.
 pub(crate) trait DialogEntity: Render + Sized + 'static {
     fn submit(&mut self, cx: &mut gpui::Context<Self>) -> bool;
     fn cancel(&mut self, cx: &mut gpui::Context<Self>);
+
+    /// Whether [`Self::footer`] supplies a pinned action row.
+    ///
+    /// This is a separate query because attaching an empty footer still adds
+    /// one 16 px flex gap inside `gpui_component::Dialog`; dialogs that keep
+    /// their row in the body must not get that extra spacing.
+    fn has_pinned_footer(&self) -> bool {
+        false
+    }
+
+    /// The pinned action row, rebuilt on every render so labels and enabled
+    /// state follow the dialog entity. Only called when
+    /// [`Self::has_pinned_footer`] returns true.
+    fn footer(&self, _view: Entity<Self>, _cx: &App) -> Option<AnyElement> {
+        None
+    }
 }
 
 /// Present one dialog entity. The entity is the dialog body; it owns its
 /// action row, so enabled state and result banners re-render with it. Escape,
 /// the close icon and the overlay route through the same cancel path.
+///
+/// The dialog box is capped at [`dialog_max_height`] so the built-in
+/// `contents` scroll region takes effect on tall bodies. Entities that pin
+/// their action row supply it through [`DialogEntity::footer`], which
+/// `gpui_component::Dialog` renders outside the scroll region.
 pub(crate) fn present_dialog<D: DialogEntity>(
     window: &mut Window,
     cx: &mut App,
@@ -379,18 +479,21 @@ pub(crate) fn present_dialog<D: DialogEntity>(
     width: f32,
 ) {
     let view = entity.clone();
-    window.open_dialog(cx, move |dialog, _window, _cx| {
+    window.open_dialog(cx, move |dialog, window, cx| {
         let ok_view = view.clone();
         let cancel_view = view.clone();
         let body_view = view.clone();
-        dialog
+        let footer_view = view.clone();
+        let dialog = dialog
             .title(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(16.0))
                     .font_semibold()
                     .child(title.clone()),
             )
             .w(px(width))
+            .max_h(dialog_max_height(window))
             .overlay_closable(false)
             .close_button(true)
             .on_ok(move |_, _window, cx| ok_view.update(cx, |this, cx| this.submit(cx)))
@@ -398,6 +501,68 @@ pub(crate) fn present_dialog<D: DialogEntity>(
                 cancel_view.update(cx, |this, cx| this.cancel(cx));
                 true
             })
-            .child(body_view)
+            .child(body_view);
+        if footer_view.read(cx).has_pinned_footer() {
+            dialog.footer(move |_, _, _, cx| {
+                footer_view
+                    .read(cx)
+                    .footer(footer_view.clone(), cx)
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            })
+        } else {
+            dialog
+        }
     });
+}
+
+// ---------------------------------------------------------------------------
+// Height-cap self-check (compile-only; no UI launch).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_height_keeps_a_bottom_gutter_below_the_gpui_component_top_offset() {
+        for viewport_height in [640.0, 720.0, 903.0, 920.0, 1080.0] {
+            let max_height = dialog_max_height_for_viewport(viewport_height);
+            let top_offset = viewport_height / 10.0;
+            assert!(
+                top_offset + max_height <= viewport_height - DIALOG_BOTTOM_GUTTER + 0.01,
+                "dialog bottom {} exceeds viewport {viewport_height} minus gutter",
+                top_offset + max_height
+            );
+            assert!(
+                max_height >= DIALOG_MIN_HEIGHT,
+                "dialog height floor not applied for viewport {viewport_height}"
+            );
+        }
+        // The capture window is 920 pt tall; the dialog must use most of it
+        // rather than being squeezed by an arbitrary small constant.
+        assert!(dialog_max_height_for_viewport(920.0) > 700.0);
+    }
+
+    #[test]
+    fn dialog_height_floors_at_the_minimum_on_short_viewports() {
+        for viewport_height in [0.0, 40.0, 100.0] {
+            assert_eq!(
+                dialog_max_height_for_viewport(viewport_height),
+                DIALOG_MIN_HEIGHT,
+                "viewport {viewport_height}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::assertions_on_constants)] // the point is to pin a compile-time constant
+    fn compat_dialog_cap_fits_the_minimum_shell_window() {
+        // `shell.rs` opens windows with a 640 pt minimum height; the whole
+        // self-hosted compat frame (body + pinned actions) must stay inside it.
+        assert!(
+            COMPAT_DIALOG_MAX_HEIGHT <= 640.0 - 80.0,
+            "compat cap {COMPAT_DIALOG_MAX_HEIGHT} too tall for the minimum window"
+        );
+    }
 }

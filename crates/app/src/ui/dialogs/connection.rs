@@ -11,8 +11,8 @@ use std::sync::Arc;
 
 use async_channel::{Receiver, Sender};
 use gpui::{
-    div, prelude::*, px, App, Context, Entity, IntoElement, ParentElement, Render, Subscription,
-    Task, Window,
+    div, prelude::*, px, AnyElement, App, Context, Entity, IntoElement, ParentElement, Render,
+    Subscription, Task, Window,
 };
 use gpui_component::{
     button::Button,
@@ -30,7 +30,7 @@ use crate::i18n::{tr, Locale};
 use crate::ui::dialogs::common::{
     action_button, action_row, checkbox_line, choice_card, error_banner, form, input_field, note,
     present_dialog, secondary_button, section, success, summary_row, text_input, warning,
-    DialogColors, DialogEntity, WIDE_DIALOG_WIDTH,
+    DialogColors, WIDE_DIALOG_WIDTH,
 };
 use crate::ui::dialogs::state::{
     connection_for_test, connection_issue_key, connection_save_allowed, first_issue, manual_bucket,
@@ -519,14 +519,6 @@ impl Render for ConnectionDialog {
         };
         let secret_state = self.current_secret_state(cx);
         let can_test = self.can_test(cx);
-        let can_save = self.can_save(cx);
-        let primary_key = if self.confirming_delete {
-            "connection.deleteConfirm"
-        } else if editing {
-            "dialog.save"
-        } else {
-            "connection.save"
-        };
 
         if self.confirming_delete {
             let connection = self.editing_connection();
@@ -536,7 +528,6 @@ impl Render for ConnectionDialog {
             let access_key = connection
                 .map(|connection| masked_access_key(&connection.access_key_id))
                 .unwrap_or_default();
-            let can_delete = self.delete_acknowledged;
             return v_flex()
                 .gap_4()
                 .child(warning(
@@ -571,46 +562,7 @@ impl Render for ConnectionDialog {
                 ))
                 .when_some(self.delete_error, |this, key| {
                     this.child(error_banner(tr(locale, key).to_owned(), colors))
-                })
-                .child(action_row(
-                    locale,
-                    "connection-delete",
-                    primary_key,
-                    can_delete,
-                    true,
-                    vec![secondary_button(
-                        "connection-delete-back",
-                        tr(locale, "dialog.back").into(),
-                        true,
-                        {
-                            let view = cx.entity().clone();
-                            move |_, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.confirming_delete = false;
-                                    this.delete_acknowledged = false;
-                                    this.delete_error = None;
-                                    cx.notify();
-                                });
-                            }
-                        },
-                    )],
-                    {
-                        let view = cx.entity().clone();
-                        move |_, window, cx| {
-                            view.update(cx, |this, cx| this.cancel(cx));
-                            window.close_dialog(cx);
-                        }
-                    },
-                    {
-                        let view = cx.entity().clone();
-                        move |_, window, cx| {
-                            let submitted = view.update(cx, |this, cx| this.submit(cx));
-                            if submitted {
-                                window.close_dialog(cx);
-                            }
-                        }
-                    },
-                ));
+                });
         }
 
         let mut body = v_flex().gap_4();
@@ -947,15 +899,85 @@ impl Render for ConnectionDialog {
             body = body.child(error_banner(tr(locale, key).to_owned(), colors));
         }
 
+        // The action row (including the delete confirmation variant) lives in
+        // the dialog footer; see `DialogEntity::footer`.
+        body
+    }
+}
+
+impl super::common::DialogEntity for ConnectionDialog {
+    fn has_pinned_footer(&self) -> bool {
+        true
+    }
+
+    /// The save/test/delete row for the current form or the delete-confirmation
+    /// row. Both variants are pinned in the dialog footer so they stay visible
+    /// while the (tall) form body scrolls in a short window.
+    fn footer(&self, view: Entity<Self>, cx: &App) -> Option<AnyElement> {
+        let locale = self.locale;
+        let primary_key = if self.confirming_delete {
+            "connection.deleteConfirm"
+        } else if self.editing.is_some() {
+            "dialog.save"
+        } else {
+            "connection.save"
+        };
+        let cancel = {
+            let view = view.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                view.update(cx, |this, cx| this.cancel(cx));
+                window.close_dialog(cx);
+            }
+        };
+        let confirm = {
+            let view = view.clone();
+            move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                let submitted = view.update(cx, |this, cx| this.submit(cx));
+                if submitted {
+                    window.close_dialog(cx);
+                }
+            }
+        };
+        if self.confirming_delete {
+            let can_delete = self.delete_acknowledged;
+            return Some(
+                action_row(
+                    locale,
+                    "connection-delete",
+                    primary_key,
+                    can_delete,
+                    true,
+                    vec![secondary_button(
+                        "connection-delete-back",
+                        tr(locale, "dialog.back").into(),
+                        true,
+                        {
+                            let view = view.clone();
+                            move |_, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.confirming_delete = false;
+                                    this.delete_acknowledged = false;
+                                    this.delete_error = None;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    )],
+                    cancel,
+                    confirm,
+                )
+                .into_any_element(),
+            );
+        }
         let mut extra = Vec::new();
-        if let Some((_id, _)) = &self.editing {
+        if self.editing.is_some() {
             extra.push(action_button(
                 "connection-delete-button",
                 tr(locale, "connection.delete").into(),
                 true,
                 true,
                 {
-                    let view = cx.entity().clone();
+                    let view = view.clone();
                     move |_, _, cx| {
                         view.update(cx, |this, cx| {
                             this.confirming_delete = true;
@@ -967,35 +989,21 @@ impl Render for ConnectionDialog {
                 },
             ));
         }
-        body = body.child(action_row(
-            locale,
-            "connection",
-            primary_key,
-            can_save,
-            false,
-            extra,
-            {
-                let view = cx.entity().clone();
-                move |_, window, cx| {
-                    view.update(cx, |this, cx| this.cancel(cx));
-                    window.close_dialog(cx);
-                }
-            },
-            {
-                let view = cx.entity().clone();
-                move |_, window, cx| {
-                    let submitted = view.update(cx, |this, cx| this.submit(cx));
-                    if submitted {
-                        window.close_dialog(cx);
-                    }
-                }
-            },
-        ));
-        body
+        Some(
+            action_row(
+                locale,
+                "connection",
+                primary_key,
+                self.can_save(cx),
+                false,
+                extra,
+                cancel,
+                confirm,
+            )
+            .into_any_element(),
+        )
     }
-}
 
-impl super::common::DialogEntity for ConnectionDialog {
     fn submit(&mut self, cx: &mut Context<Self>) -> bool {
         if self.confirming_delete {
             if !self.delete_acknowledged {
