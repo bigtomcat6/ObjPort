@@ -22,7 +22,7 @@ use gpui::{
 use gpui_component::input::{InputEvent, InputState};
 
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{v_flex, ActiveTheme, Root};
+use gpui_component::{v_flex, ActiveTheme, Root, WindowExt};
 
 use crate::bridge::{BridgeCommand, BridgeEvent, MessageLevel, TransferBridge};
 use crate::browser_state::{
@@ -1826,6 +1826,17 @@ impl Render for ObjPortApp {
             gpui_component::resizable::ResizableState::default()
         });
         self.sync_filter_from_active_tab(window, cx);
+        // The crumb popup is deferred to paint above the whole tree so the
+        // center pane cannot cover or clip it. That also lifts it over the
+        // palette scrim, shell modals and native dialogs, so drop it before
+        // any of those is rendered.
+        if self.palette_open
+            || self.pending.is_some()
+            || self.settings_open
+            || window.has_active_dialog(cx)
+        {
+            self.crumb_menu = None;
+        }
         let body = h_resizable("objport-main-split")
             .with_state(&resizable_state)
             .child(

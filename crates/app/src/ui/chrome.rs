@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Toolbar, connection tree, tabs, breadcrumb and status chrome.
 
-use gpui::{div, prelude::*, px, ClickEvent, Div, InteractiveElement, SharedString, Window};
+use gpui::{
+    deferred, div, prelude::*, px, ClickEvent, Div, InteractiveElement, SharedString, Window,
+};
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::{h_flex, v_flex, StyledExt};
 
@@ -835,11 +837,16 @@ impl ObjPortApp {
                     .child(truncating(crumb.label)),
             )
             .when(is_open, |this| {
-                this.child(
+                // Keep the popup anchored under this segment's label, but defer
+                // its paint past the whole tree: the opaque center pane and the
+                // taller siblings are drawn later in tree order and would
+                // otherwise cover or clip the menu.
+                let menu_left = if index > 0 { 16.0 } else { 0.0 };
+                this.child(deferred(
                     div()
                         .absolute()
                         .top(px(28.0))
-                        .left(px(12.0))
+                        .left(px(menu_left))
                         .min_w(px(180.0))
                         .p(px(4.0))
                         .rounded(px(RADIUS))
@@ -847,6 +854,7 @@ impl ObjPortApp {
                         .border_color(colors.border)
                         .bg(colors.menu)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .children(siblings.unwrap_or_default().into_iter().map(|choice| {
@@ -918,7 +926,7 @@ impl ObjPortApp {
                                     .child(tr(locale, "crumb.noSiblings")),
                             )
                         }),
-                )
+                ))
             })
     }
 
