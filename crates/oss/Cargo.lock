@@ -637,6 +637,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "hex",
+ "libc",
  "rusqlite",
  "serde",
  "sha2",
@@ -651,6 +652,7 @@ name = "objport-oss"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "objport-core",
  "oss-native-sdk",
  "tempfile",
@@ -666,6 +668,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 [[package]]
 name = "oss-native-sdk"
 version = "0.1.0"
+source = "git+https://github.com/bigtomcat6/alibabacloud-oss.git?rev=da79e2bf693603c0e1f931143cbdb1be0aa68621#da79e2bf693603c0e1f931143cbdb1be0aa68621"
 dependencies = [
  "bytes",
  "futures-core",

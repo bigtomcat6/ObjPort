@@ -76,8 +76,10 @@ impl OssConfig {
         self.with_endpoint(ACCELERATED_ENDPOINT)
     }
 
-    /// Set the externally enforced exclusive key prefix used by same-key
-    /// transitions. A leading or trailing `/` is normalized away.
+    /// Legacy compatibility setting. Same-key transitions no longer require an
+    /// exclusive prefix; they rely on the immediate source-ETag condition and
+    /// explicit app confirmation. The value is retained for source
+    /// compatibility and is not sent on the wire.
     #[must_use]
     pub fn with_exclusive_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.exclusive_prefix = Some(prefix.into());
@@ -97,7 +99,7 @@ impl OssConfig {
         self.endpoint.as_deref()
     }
 
-    /// The raw exclusive-prefix setting, if any.
+    /// The legacy exclusive-prefix setting, if any.
     pub fn exclusive_prefix(&self) -> Option<&str> {
         self.exclusive_prefix.as_deref()
     }
@@ -106,6 +108,35 @@ impl OssConfig {
         match self.endpoint.as_deref() {
             Some(endpoint) => endpoint.to_owned(),
             None => format!("oss-{}.aliyuncs.com", self.region),
+        }
+    }
+
+    /// Endpoint used for bucket-level control requests such as
+    /// `GetBucketVersioning`.
+    ///
+    /// A transfer-accelerated data endpoint must not carry the versioning
+    /// preflight. The control client therefore uses the normal regional host
+    /// whenever the data endpoint is one of the documented acceleration hosts.
+    /// Explicit non-accelerated endpoints (including loopback test servers) are
+    /// preserved so tests and private deployments do not contact public OSS.
+    pub(crate) fn control_endpoint_host(&self) -> String {
+        let regional = || format!("oss-{}.aliyuncs.com", self.region);
+        let Some(endpoint) = self.endpoint.as_deref() else {
+            return regional();
+        };
+        let host = endpoint
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(endpoint);
+        let host = host
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or(host)
+            .to_ascii_lowercase();
+        if host.contains("accelerate") {
+            regional()
+        } else {
+            endpoint.to_owned()
         }
     }
 
@@ -167,6 +198,11 @@ mod tests {
     fn acceleration_and_explicit_endpoints_are_explicit() {
         let accelerated = OssConfig::new("bucket", "cn-hangzhou").with_accelerated_endpoint();
         assert_eq!(accelerated.endpoint_host(), ACCELERATED_ENDPOINT);
+        assert_eq!(
+            accelerated.control_endpoint_host(),
+            "oss-cn-hangzhou.aliyuncs.com",
+            "versioning preflight must use the regional non-accelerated host"
+        );
 
         let overseas = OssConfig::new("bucket", "cn-hongkong")
             .with_endpoint("oss-accelerate-overseas.aliyuncs.com");
@@ -174,6 +210,14 @@ mod tests {
             overseas.endpoint_host(),
             "oss-accelerate-overseas.aliyuncs.com"
         );
+        assert_eq!(
+            overseas.control_endpoint_host(),
+            "oss-cn-hongkong.aliyuncs.com"
+        );
+
+        let loopback =
+            OssConfig::new("bucket", "cn-hangzhou").with_endpoint("http://127.0.0.1:9000");
+        assert_eq!(loopback.control_endpoint_host(), "http://127.0.0.1:9000");
     }
 
     #[test]

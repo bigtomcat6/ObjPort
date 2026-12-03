@@ -3990,9 +3990,11 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
  "walkdir",
  "zeroize",
 ]
@@ -4007,6 +4009,7 @@ dependencies = [
  "fs4",
  "futures-util",
  "hex",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4023,6 +4026,7 @@ name = "objport-oss"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
  "objport-core",
  "oss-native-sdk",
  "tempfile",
@@ -4105,6 +4109,7 @@ dependencies = [
 [[package]]
 name = "oss-native-sdk"
 version = "0.1.0"
+source = "git+https://github.com/bigtomcat6/alibabacloud-oss.git?rev=da79e2bf693603c0e1f931143cbdb1be0aa68621#da79e2bf693603c0e1f931143cbdb1be0aa68621"
 dependencies = [
  "bytes",
  "futures-core",

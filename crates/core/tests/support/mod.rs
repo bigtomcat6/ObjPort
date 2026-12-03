@@ -71,6 +71,7 @@ pub struct FakeConfig {
     pub complete_fail_before_commit: usize,
     pub complete_commit_then_fail: bool,
     pub copy_fail_before_commit: usize,
+    pub copy_unsupported: bool,
     pub copy_commit_then_fail: bool,
     pub head_failures: usize,
     pub head_crc_mismatch: bool,
@@ -114,6 +115,7 @@ impl Default for FakeConfig {
             complete_fail_before_commit: 0,
             complete_commit_then_fail: false,
             copy_fail_before_commit: 0,
+            copy_unsupported: false,
             copy_commit_then_fail: false,
             head_failures: 0,
             head_crc_mismatch: false,
@@ -246,6 +248,16 @@ impl FakeStorage {
             .get_mut(key)
             .unwrap()
             .class = class;
+    }
+
+    pub fn force_crc(&self, key: &str, crc: Option<Checksum>) {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .get_mut(key)
+            .unwrap()
+            .crc64_xz = crc;
     }
 
     pub fn force_identity(&self, key: &str, identity: ObjectIdentity) {
@@ -702,6 +714,11 @@ impl Storage for FakeStorage {
     ) -> Result<TransitionResult, StorageError> {
         let mut state = self.state.lock().unwrap();
         state.counts.copy += 1;
+        if self.config.lock().unwrap().copy_unsupported {
+            return Err(StorageError::Unsupported {
+                message: "injected unsupported class/redundancy combination".into(),
+            });
+        }
         {
             let mut config = self.config.lock().unwrap();
             if config.copy_fail_before_commit > 0 {

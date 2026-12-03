@@ -46,6 +46,85 @@ pub struct ScanPlan {
     pub skipped_non_raw: usize,
 }
 
+/// One regular file the user selected explicitly in the native picker.
+///
+/// Unlike [`ScanPlanner::scan`], an explicit selection is not subject to the
+/// configured RAW extension allowlist. `relative_path` is the confirmed
+/// destination under the upload prefix; no directory is walked, so sibling
+/// files are never discovered or registered by this selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedFile {
+    /// Absolute path of the selected regular file. Symlinks are rejected.
+    pub absolute_path: PathBuf,
+    /// Destination path relative to the upload prefix, using `/` separators.
+    pub relative_path: String,
+}
+
+/// Validate explicitly selected files and map each to its destination key.
+///
+/// Only the listed files are read. Each must be an absolute path to a
+/// regular file that is not a symlink; the fingerprint is taken from
+/// `symlink_metadata` so a link can never be followed. Duplicate keys are a
+/// hard failure rather than a silent winner.
+pub(crate) fn selected_plan(prefix: &str, files: &[SelectedFile]) -> Result<ScanPlan> {
+    let prefix = validate_prefix(prefix)?;
+    let mut entries = Vec::with_capacity(files.len());
+    let mut seen = BTreeMap::<String, PathBuf>::new();
+    for file in files {
+        if !file.absolute_path.is_absolute() {
+            return Err(Error::InvalidInput(format!(
+                "selected file path must be absolute: {}",
+                file.absolute_path.display()
+            )));
+        }
+        if file.absolute_path.to_str().is_none() {
+            return Err(Error::InvalidInput(format!(
+                "selected file path is not valid UTF-8: {}",
+                file.absolute_path.display()
+            )));
+        }
+        let metadata = std::fs::symlink_metadata(&file.absolute_path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(Error::InvalidInput(format!(
+                "symlinks are not followed: {}",
+                file.absolute_path.display()
+            )));
+        }
+        if !metadata.is_file() {
+            return Err(Error::InvalidInput(format!(
+                "selected path is not a regular file: {}",
+                file.absolute_path.display()
+            )));
+        }
+        validate_relative(&file.relative_path)?;
+        let key = ObjectKey::join(&prefix, &file.relative_path).map_err(Error::InvalidInput)?;
+        if let Some(existing) = seen.insert(key.as_str().to_owned(), file.absolute_path.clone()) {
+            return Err(Error::InvalidInput(format!(
+                "duplicate object key {:?} from {} and {}",
+                key,
+                existing.display(),
+                file.absolute_path.display()
+            )));
+        }
+        entries.push(ScanEntry {
+            absolute_path: file.absolute_path.clone(),
+            relative_path: file.relative_path.clone(),
+            key,
+            fingerprint: FileFingerprint::from_metadata(&metadata)?,
+        });
+    }
+    entries.sort_by(|left, right| left.key.as_str().cmp(right.key.as_str()));
+    Ok(ScanPlan {
+        // A direct selection has no single scanned directory. Keep the plan
+        // root empty so no caller mistakes it for a walked folder.
+        root: PathBuf::new(),
+        prefix,
+        entries,
+        skipped_non_file: 0,
+        skipped_non_raw: 0,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct ScanPlanner {
     raw_extensions: BTreeSet<String>,
@@ -178,6 +257,22 @@ impl ScanPlanner {
         }
         Ok(unique)
     }
+}
+
+fn validate_relative(relative: &str) -> Result<()> {
+    if relative.is_empty() || relative.starts_with('/') || relative.ends_with('/') {
+        return Err(Error::InvalidInput(format!(
+            "unsafe selected relative path: {relative:?}"
+        )));
+    }
+    for segment in relative.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(Error::InvalidInput(format!(
+                "unsafe selected relative path: {relative:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_prefix(prefix: &str) -> Result<String> {

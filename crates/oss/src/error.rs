@@ -9,6 +9,7 @@
 //! applied a mutation is reported as transient/ambiguous so a caller can
 //! reconcile instead of treating it as success.
 
+use objport_core::browser::{BrowseError, BrowseErrorKind};
 use objport_core::{ObjectKey, StorageError};
 use oss_native_sdk::{Error as SdkError, InvalidInput, OutcomeUnknown, ServiceError};
 
@@ -198,10 +199,167 @@ fn service_detail(error: &ServiceError) -> String {
     detail
 }
 
+/// Map an SDK error for a browser operation into the provider-neutral
+/// [`BrowseError`] contract. The configured region is used only to describe a
+/// wrong-region response; a service-supplied endpoint is reported as a
+/// diagnostic and is never used to route or rebuild a client.
+pub(crate) fn map_browse_error(configured_region: &str, error: SdkError) -> BrowseError {
+    match error {
+        SdkError::InvalidInput(error) => {
+            let operation = error
+                .operation
+                .map(|operation| operation.as_str())
+                .unwrap_or("request");
+            BrowseError::new(BrowseErrorKind::Permanent).with_detail(format!(
+                "OSS rejected {operation} locally; nothing was sent"
+            ))
+        }
+        SdkError::OutcomeUnknown(error) => {
+            let mut mapped = BrowseError::new(BrowseErrorKind::Transient).with_detail(format!(
+                "OSS outcome is unknown during {} ({}); reconcile before retrying",
+                error.operation, error.phase
+            ));
+            if error.may_have_applied {
+                mapped.detail = mapped
+                    .detail
+                    .map(|detail| format!("{detail}; the mutation may have been applied"));
+            }
+            mapped.request_id = error.diagnostics.request_id.clone();
+            mapped.error_code = error.diagnostics.ec.clone();
+            mapped
+        }
+        SdkError::Service(service) => browse_service_error(configured_region, &service),
+    }
+}
+
+/// Map a `HeadObject` error. A bodyless HEAD 404 with no code (or NoSuchKey) is
+/// the provider's explicit missing-object answer. A different 404 (for example
+/// NoSuchBucket) is not an object-missing answer and fails closed.
+pub(crate) fn map_browse_head_error(configured_region: &str, error: SdkError) -> BrowseError {
+    if let SdkError::Service(service) = &error {
+        if service.http_status == 404 {
+            return match service.code.as_deref() {
+                None | Some("NoSuchKey") => {
+                    let mut mapped = BrowseError::new(BrowseErrorKind::NotFound)
+                        .with_detail("OSS reported NoSuchKey for HeadObject");
+                    mapped.request_id = service.request_id.clone();
+                    mapped.error_code = service.ec.clone();
+                    mapped
+                }
+                Some(_) => {
+                    let mut mapped = BrowseError::new(BrowseErrorKind::Permanent)
+                        .with_detail(browse_service_detail(service));
+                    mapped.request_id = service.request_id.clone();
+                    mapped.error_code = service.ec.clone();
+                    mapped
+                }
+            };
+        }
+    }
+    map_browse_error(configured_region, error)
+}
+
+fn browse_service_error(configured_region: &str, error: &ServiceError) -> BrowseError {
+    let detail = browse_service_detail(error);
+    let kind = if error.is_invalid_access_key() {
+        BrowseErrorKind::InvalidAccessKey
+    } else if error.is_signature_mismatch() {
+        BrowseErrorKind::SignatureMismatch
+    } else if error.is_access_denied() {
+        // AccessDenied is distinct from other authorization failures: the
+        // pre-save probe may treat it as a saveable restricted connection.
+        BrowseErrorKind::PermissionDenied
+    } else if error.http_status == 401 {
+        BrowseErrorKind::InvalidAccessKey
+    } else if error.is_auth_failure() {
+        // A disabled account or another non-AccessDenied auth failure is not
+        // evidence that a restricted bucket policy can still be used.
+        BrowseErrorKind::Permanent
+    } else if error.is_timeout() {
+        BrowseErrorKind::Timeout
+    } else if error.is_wrong_region() {
+        // The reported endpoint is diagnostic only; no caller may route
+        // credentials with it. A missing report stays explicitly unknown.
+        let mut mapped = BrowseError::region_mismatch(
+            configured_region,
+            "different region".to_owned(),
+            error.endpoint.clone(),
+        )
+        .with_detail(detail);
+        mapped.request_id = error.request_id.clone();
+        mapped.error_code = error.ec.clone();
+        return mapped;
+    } else if error.is_object_unrestored() {
+        BrowseErrorKind::NotRestored
+    } else if error.is_already_exists() {
+        BrowseErrorKind::AlreadyExists
+    } else if error.is_not_found() {
+        BrowseErrorKind::NotFound
+    } else if error.http_status == 416 {
+        BrowseErrorKind::RangeInvalid
+    } else if error.http_status == 412 {
+        BrowseErrorKind::Integrity
+    } else if error.http_status == 408
+        || error.http_status == 429
+        || (500..=599).contains(&error.http_status)
+    {
+        BrowseErrorKind::Transient
+    } else if (200..=299).contains(&error.http_status) {
+        // OSS can return HTTP 200 with an <Error> document. Never success.
+        BrowseErrorKind::Transient
+    } else {
+        BrowseErrorKind::Permanent
+    };
+
+    let mut mapped = BrowseError::new(kind).with_detail(detail);
+    mapped.request_id = error.request_id.clone();
+    mapped.error_code = error.ec.clone();
+    mapped
+}
+
+fn browse_service_detail(error: &ServiceError) -> String {
+    // Only known codes are rendered as literals. Provider/proxy text, message
+    // bodies and host ids are deliberately excluded; RequestId and EC are
+    // retained separately as diagnostics.
+    let mut detail = format!("HTTP {}", error.http_status);
+    if let Some(code) = [
+        "AccessDenied",
+        "FileAlreadyExists",
+        "FileImmutable",
+        "InternalError",
+        "InvalidAccessKeyId",
+        "InvalidArgument",
+        "InvalidBucketName",
+        "InvalidDigest",
+        "InvalidObjectState",
+        "InvalidRange",
+        "NoSuchBucket",
+        "NoSuchKey",
+        "NoSuchUpload",
+        "PermanentRedirect",
+        "PreconditionFailed",
+        "RangeNotSatisfiable",
+        "RestoreAlreadyInProgress",
+        "SecurityTokenExpired",
+        "SignatureDoesNotMatch",
+    ]
+    .into_iter()
+    .find(|code| error.is_code(code))
+    {
+        detail.push_str(&format!(", code={code}"));
+    }
+    if error.may_have_applied {
+        detail.push_str(", the mutation may have been applied");
+    }
+    detail
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use oss_native_sdk::InvalidInput;
+
+    const REGION: &str = "cn-hangzhou";
 
     fn object_key() -> ObjectKey {
         ObjectKey::new("library/raw/a.NEF").unwrap()
@@ -215,6 +373,7 @@ mod tests {
             request_id: Some("request-1".into()),
             host_id: Some("host-1".into()),
             ec: Some("ec-1".into()),
+            endpoint: None,
             recommend_doc: None,
             server_time_ms: None,
             may_have_applied: status == 408 || status >= 500,
@@ -317,6 +476,7 @@ mod tests {
             request_id: None,
             host_id: None,
             ec: None,
+            endpoint: None,
             recommend_doc: None,
             server_time_ms: None,
             may_have_applied: true,
@@ -363,6 +523,7 @@ mod tests {
             request_id: Some("Cookie: session=synthetic-session".into()),
             host_id: Some("https://proxy.example.test/?Signature=synthetic-signature".into()),
             ec: Some("synthetic-key-fragment".into()),
+            endpoint: None,
             recommend_doc: None,
             server_time_ms: None,
             may_have_applied: false,
@@ -397,6 +558,7 @@ mod tests {
             request_id: Some("init-req".into()),
             host_id: Some("init-host".into()),
             ec: Some("0026-00000003".into()),
+            endpoint: None,
             recommend_doc: None,
             server_time_ms: None,
             may_have_applied: true,
@@ -412,6 +574,95 @@ mod tests {
         assert!(!text.contains("Signature"));
         assert!(!text.contains("Cookie"));
         assert!(!text.contains("session"));
+    }
+
+    fn browse_service(status: u16, code: Option<&str>) -> SdkError {
+        SdkError::Service(Box::new(ServiceError {
+            http_status: status,
+            code: code.map(str::to_owned),
+            message: Some("reflected Authorization: secret".into()),
+            request_id: Some("browse-request".into()),
+            host_id: Some("reflected-host.example".into()),
+            ec: Some("browse-ec".into()),
+            endpoint: None,
+            recommend_doc: None,
+            server_time_ms: None,
+            may_have_applied: status == 408 || status >= 500,
+        }))
+    }
+
+    #[test]
+    fn browse_access_denied_keeps_request_id_and_ec_but_not_message() {
+        let mapped = map_browse_error(REGION, browse_service(403, Some("AccessDenied")));
+        assert!(matches!(mapped.kind, BrowseErrorKind::PermissionDenied));
+        assert_eq!(mapped.request_id.as_deref(), Some("browse-request"));
+        assert_eq!(mapped.error_code.as_deref(), Some("browse-ec"));
+        let text = mapped.to_string();
+        assert!(!text.contains("reflected"));
+        assert!(!text.contains("secret"));
+        assert!(!text.contains("reflected-host"));
+    }
+
+    #[test]
+    fn browse_distinguishes_bad_key_signature_and_unrestored() {
+        assert!(matches!(
+            map_browse_error(REGION, browse_service(403, Some("InvalidAccessKeyId"))).kind,
+            BrowseErrorKind::InvalidAccessKey
+        ));
+        assert!(matches!(
+            map_browse_error(REGION, browse_service(403, Some("SignatureDoesNotMatch"))).kind,
+            BrowseErrorKind::SignatureMismatch
+        ));
+        assert!(matches!(
+            map_browse_error(REGION, browse_service(403, Some("InvalidObjectState"))).kind,
+            BrowseErrorKind::NotRestored
+        ));
+        assert!(matches!(
+            map_browse_error(REGION, browse_service(403, Some("UserDisable"))).kind,
+            BrowseErrorKind::Permanent
+        ));
+        assert!(matches!(
+            map_browse_error(REGION, browse_service(416, Some("InvalidRange"))).kind,
+            BrowseErrorKind::RangeInvalid
+        ));
+        assert!(matches!(
+            map_browse_error(REGION, browse_service(412, Some("PreconditionFailed"))).kind,
+            BrowseErrorKind::Integrity
+        ));
+    }
+
+    #[test]
+    fn browse_wrong_region_reports_endpoint_but_does_not_use_it_for_routing() {
+        let mut error = match browse_service(301, Some("PermanentRedirect")) {
+            SdkError::Service(service) => *service,
+            _ => unreachable!(),
+        };
+        error.endpoint = Some("oss-cn-shanghai.aliyuncs.com".into());
+        let mapped = map_browse_error(REGION, SdkError::Service(Box::new(error)));
+        match mapped.kind {
+            BrowseErrorKind::RegionMismatch(details) => {
+                assert_eq!(details.expected, REGION);
+                assert_eq!(
+                    details.endpoint.as_deref(),
+                    Some("oss-cn-shanghai.aliyuncs.com")
+                );
+            }
+            other => panic!("expected region mismatch, got {other:?}"),
+        }
+        assert_eq!(mapped.request_id.as_deref(), Some("browse-request"));
+        assert_eq!(mapped.error_code.as_deref(), Some("browse-ec"));
+    }
+
+    #[test]
+    fn browse_head_missing_object_and_missing_bucket_are_not_conflated() {
+        let key = object_key();
+        let missing = map_browse_head_error(REGION, browse_service(404, None));
+        assert!(matches!(missing.kind, BrowseErrorKind::NotFound));
+        let missing_bucket =
+            map_browse_head_error(REGION, browse_service(404, Some("NoSuchBucket")));
+        assert!(matches!(missing_bucket.kind, BrowseErrorKind::Permanent));
+        assert!(!missing_bucket.to_string().contains("reflected"));
+        let _ = key;
     }
 
     #[test]

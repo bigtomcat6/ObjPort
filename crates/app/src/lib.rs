@@ -10,11 +10,24 @@
 //! follow their type documentation.
 #![allow(missing_docs)]
 
+// The developer demo is compiled only in debug builds. Enabling the feature in
+// a release profile is a configuration error rather than a silently shipped
+// surface.
+#[cfg(all(feature = "demo", not(debug_assertions)))]
+compile_error!("the `demo` feature is developer-only and must not be enabled in release builds");
+
 pub mod bridge;
+pub mod browser_state;
+pub mod connections;
 pub mod credentials;
+#[cfg(all(feature = "demo", debug_assertions))]
+pub mod demo;
 pub mod engine_bridge;
 pub mod estimate;
+pub mod i18n;
+pub mod jobs;
 pub mod model;
+pub mod provider;
 pub mod scan;
 pub mod settings;
 pub mod ui;
@@ -37,6 +50,7 @@ pub use estimate::{
     archive_decision, count_upload_paths, estimate_costs, format_bytes, format_cny, format_count,
     ArchiveDecision, CostEstimate, EstimateInputs, RateBasis, UploadPathCounts, PRICE_SOURCE_URL,
 };
+pub use i18n::{set_component_locale, tr, Locale, MISSING_TRANSLATION};
 pub use model::{
     run_scan, AppModel, BatchState, BrowseState, LibraryState, ScanPhase, Screen,
     SettingsFieldError, StatusMessage,

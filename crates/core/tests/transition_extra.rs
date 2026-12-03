@@ -2,7 +2,7 @@ mod support;
 
 use std::time::Duration;
 
-use objport_core::{ErrorKind, Event, ObjectStatus, StorageClass, TransitionOutcome};
+use objport_core::{ErrorKind, ObjectStatus, StorageClass, TransitionOutcome};
 use support::{pattern, Harness};
 
 async fn verified_harness(files: &[(&str, &[u8])]) -> (Harness, objport_core::ObjectKey) {
@@ -57,20 +57,20 @@ async fn already_archived_transition_still_rechecks_remote_head() {
 }
 
 #[tokio::test]
-async fn transition_key_must_be_inside_the_exclusive_prefix() {
+async fn manual_transition_accepts_an_app_owned_key_outside_the_legacy_prefix() {
     let bytes = pattern(1024);
     let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
         config.retry_base_delay = Duration::from_millis(1);
     });
     let keys = harness.scan(&["nef"], "outside/raw");
     harness.engine.upload_key(&keys[0]).await.unwrap();
-    let error = harness
+    let report = harness
         .engine
         .transition_key(&keys[0], StorageClass::Archive)
         .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Capability);
-    assert_eq!(harness.fake.counts().copy, 0);
+        .unwrap();
+    assert_eq!(report.outcome, TransitionOutcome::Archived);
+    assert_eq!(harness.fake.counts().copy, 1);
 }
 
 #[tokio::test]
@@ -92,28 +92,21 @@ async fn archived_record_is_rechecked_against_remote_head() {
 }
 
 #[tokio::test]
-async fn auto_transition_without_exclusive_prefix_reports_failure_without_copy() {
+async fn auto_transition_without_exclusive_prefix_runs_after_verification() {
     let bytes = pattern(1024);
     let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
         config.exclusive_prefix = None;
         config.auto_transition = Some(StorageClass::Archive);
         config.retry_base_delay = Duration::from_millis(1);
     });
-    let mut events = harness.engine.subscribe();
     let keys = harness.scan(&["nef"], "library/raw");
     let report = harness.engine.upload_key(&keys[0]).await.unwrap();
-    assert_eq!(report.status, ObjectStatus::Verified);
-    assert!(report.transition.is_none());
-    assert_eq!(harness.fake.counts().copy, 0);
-    let mut saw_failure = false;
-    while let Ok(event) = events.try_recv() {
-        if let Event::TransitionFailed { key, .. } = event {
-            if key == keys[0] {
-                saw_failure = true;
-            }
-        }
-    }
-    assert!(saw_failure);
+    assert_eq!(report.status, ObjectStatus::Archived);
+    assert_eq!(
+        report.transition.unwrap().outcome,
+        TransitionOutcome::Archived
+    );
+    assert_eq!(harness.fake.counts().copy, 1);
 }
 
 #[tokio::test]
@@ -200,6 +193,34 @@ async fn same_key_unsupported_is_distinct_and_does_not_copy() {
         snapshot.transition_reason,
         Some(objport_core::TransitionReason::SameKeyUnsupported)
     );
+}
+
+#[tokio::test]
+async fn definitive_provider_unsupported_is_skipped_with_detail_not_archived() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.copy_unsupported = true;
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    harness.engine.upload_key(&keys[0]).await.unwrap();
+    let report = harness
+        .engine
+        .transition_key(&keys[0], StorageClass::DeepColdArchive)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.outcome,
+        TransitionOutcome::NotEligible(objport_core::TransitionReason::MissingCapability)
+    );
+    assert!(report
+        .detail
+        .as_deref()
+        .is_some_and(|detail| detail.contains("unsupported class/redundancy")));
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::TransitionNotEligible);
+    assert_eq!(snapshot.storage_class, Some(StorageClass::Standard));
+    assert_eq!(harness.fake.counts().copy, 1);
 }
 
 #[tokio::test]

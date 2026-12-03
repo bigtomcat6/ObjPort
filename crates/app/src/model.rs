@@ -418,10 +418,11 @@ pub struct AppModel {
     view_generation: Option<u64>,
     scope_unsaved: bool,
     pub(crate) archive_affirmed: bool,
+    #[cfg(test)]
     credential_revision: u64,
-    credential_write_pending: bool,
 }
 
+#[cfg(test)]
 pub(crate) struct CredentialRequest {
     pub access_key_id: String,
     scope_revision: u64,
@@ -450,8 +451,8 @@ impl AppModel {
             view_generation: None,
             scope_unsaved: false,
             archive_affirmed: false,
+            #[cfg(test)]
             credential_revision: 0,
-            credential_write_pending: false,
         };
         model.load_settings();
         model.secret_saved = model.settings.credential_configured;
@@ -677,10 +678,14 @@ impl AppModel {
 
     pub(crate) fn revoke_transfer_view(&mut self, bridge: &dyn crate::TransferBridge) {
         self.scope_revision = bridge.revoke_scope();
-        self.credential_revision += 1;
+        #[cfg(test)]
+        {
+            self.credential_revision += 1;
+        }
         self.clear_transfer_view();
     }
 
+    #[cfg(test)]
     pub(crate) fn scope_form_edited(&mut self, bridge: &dyn crate::TransferBridge) {
         self.revoke_transfer_view(bridge);
         self.scope_unsaved = true;
@@ -938,12 +943,10 @@ impl AppModel {
         Ok(AccessCredentials::new(access_key_id.to_owned(), secret))
     }
 
+    #[cfg(test)]
     pub(crate) fn credential_request(&self) -> Result<CredentialRequest, &'static str> {
         if self.scope_unsaved {
             return Err("Save the edited scope settings first.");
-        }
-        if self.credential_write_pending {
-            return Err("Wait for the credential store operation to finish.");
         }
         if self.settings.access_key_id.is_empty() {
             return Err("Enter and save an access key ID first.");
@@ -955,6 +958,7 @@ impl AppModel {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn credential_request_current(&self, request: &CredentialRequest) -> bool {
         !self.scope_unsaved
             && request.scope_revision == self.scope_revision
@@ -962,23 +966,7 @@ impl AppModel {
             && request.access_key_id == self.settings.access_key_id
     }
 
-    pub(crate) fn begin_credential_write(
-        &mut self,
-        bridge: &dyn crate::TransferBridge,
-    ) -> Result<CredentialRequest, &'static str> {
-        self.credential_request()?;
-        self.revoke_transfer_view(bridge);
-        let request = self.credential_request()?;
-        self.credential_write_pending = true;
-        self.set_secret_present(false);
-        Ok(request)
-    }
-
-    pub(crate) fn finish_credential_write(&mut self, request: &CredentialRequest) -> bool {
-        self.credential_write_pending = false;
-        self.credential_request_current(request)
-    }
-
+    #[cfg(test)]
     pub(crate) fn accept_credentials(
         &mut self,
         request: &CredentialRequest,
@@ -1001,6 +989,7 @@ impl AppModel {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn connect_history(
         &mut self,
         bridge: &dyn crate::TransferBridge,
@@ -1018,6 +1007,7 @@ impl AppModel {
         bridge.send(crate::BridgeCommand::LoadDurable { scope })
     }
 
+    #[cfg(test)]
     pub(crate) fn reconcile_visible(
         &self,
         bridge: &dyn crate::TransferBridge,

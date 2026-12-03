@@ -10,16 +10,16 @@ use objport_core::{
     TransitionRequest, TransitionResult, UploadPartRequest, UploadedPart,
 };
 use oss_native_sdk::{
-    Client, CompletedPart, Credentials, ETag, HeadObjectResponse, ServerSideEncryption,
-    StorageClass as OssStorageClass, VersioningStatus,
+    Client, CompletedPart, Credentials, ETag, Error as SdkError, HeadObjectResponse,
+    ServerSideEncryption, VersioningStatus,
 };
 
 use crate::config::{OssConfig, OssConfigError, COPY_TRANSITION_MAX_BYTES, PROVIDER};
 use crate::error::{map_error, map_head_error, map_initiate_error};
 use crate::mapping::{
     attempt_token_from_head_metadata, copy_encryption, copy_encryption_preserved, crc64_checksum,
-    key_under_prefix, normalize_prefix, object_identity, portable_metadata_headers,
-    sha256_from_head_metadata, storage_class_from_oss, storage_class_to_oss,
+    object_identity, portable_metadata_headers, sha256_from_head_metadata, storage_class_from_oss,
+    storage_class_to_oss,
 };
 
 /// Alibaba Cloud OSS storage adapter bound to one bucket and region.
@@ -27,52 +27,54 @@ pub struct OssStorage {
     target: Target,
     bucket: String,
     client: Client,
-    /// Independently enforced copy guard; transitions are advertised only if
-    /// this is configured.
-    exclusive_prefix: Option<String>,
+    /// Separate non-accelerated client for bucket-level versioning state.
+    control_client: Client,
 }
 
 impl std::fmt::Debug for OssStorage {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Never render the SDK client internals or credentials. The endpoint
-        // and region are not secret; the prefix is part of the object scope.
-        let endpoint = if self.exclusive_prefix.is_some() {
-            "copy guarded"
-        } else {
-            "copy disabled"
-        };
+        // Never render the SDK client internals or credentials.
         formatter
             .debug_struct("OssStorage")
             .field("target", &self.target)
             .field("bucket", &self.bucket)
-            .field("transitions", &endpoint)
+            .field(
+                "transitions",
+                &"guarded by immediate source HEAD ETag; confirmation required",
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl OssStorage {
-    /// Build the adapter and SDK client. Client construction performs no I/O;
+    /// Build the adapter and SDK clients. Client construction performs no I/O;
     /// invalid endpoint, region or credential configuration fails here.
     pub fn new(config: OssConfig, credentials: Credentials) -> Result<Self, OssConfigError> {
         config.validate()?;
         let target =
             Target::new(PROVIDER, config.bucket(), config.region()).map_err(OssConfigError::new)?;
-        let exclusive_prefix =
-            normalize_prefix(config.exclusive_prefix()).map_err(OssConfigError::new)?;
         let client = Client::builder()
             .endpoint(config.endpoint_host())
+            .region(config.region())
+            .credentials(credentials.clone())
+            .build()
+            .map_err(|error| {
+                OssConfigError::new(format!("could not build the OSS client: {error}"))
+            })?;
+        let control_client = Client::builder()
+            .endpoint(config.control_endpoint_host())
             .region(config.region())
             .credentials(credentials)
             .build()
             .map_err(|error| {
-                OssConfigError::new(format!("could not build the OSS client: {error}"))
+                OssConfigError::new(format!("could not build the OSS control client: {error}"))
             })?;
 
         Ok(Self {
             target,
             bucket: config.bucket().to_owned(),
             client,
-            exclusive_prefix,
+            control_client,
         })
     }
 
@@ -89,25 +91,31 @@ impl OssStorage {
                 sha256_metadata: true,
                 crc64_xz: true,
             },
-            direct_classes: vec![StorageClass::Standard],
-            transition: self
-                .exclusive_prefix
-                .as_ref()
-                .map(|_| TransitionCapability {
-                    same_key: true,
-                    classes: vec![
-                        StorageClass::Ia,
-                        StorageClass::Archive,
-                        StorageClass::ColdArchive,
-                        StorageClass::DeepColdArchive,
-                    ],
-                    max_bytes: Some(COPY_TRANSITION_MAX_BYTES),
-                }),
+            // Official InitiateMultipartUpload accepts `x-oss-storage-class`
+            // for these classes. Region/account policy may still reject a
+            // direct class; that is surfaced, never silently downgraded.
+            direct_classes: vec![
+                StorageClass::Standard,
+                StorageClass::Ia,
+                StorageClass::Archive,
+                StorageClass::ColdArchive,
+                StorageClass::DeepColdArchive,
+            ],
+            transition: Some(TransitionCapability {
+                same_key: true,
+                classes: vec![
+                    StorageClass::Ia,
+                    StorageClass::Archive,
+                    StorageClass::ColdArchive,
+                    StorageClass::DeepColdArchive,
+                ],
+                max_bytes: Some(COPY_TRANSITION_MAX_BYTES),
+            }),
         }
     }
 
     async fn versioning_status(&self) -> Result<VersioningStatus, StorageError> {
-        self.client
+        self.control_client
             .get_bucket_versioning(&self.bucket)
             .await
             .map(|response| response.status)
@@ -265,13 +273,6 @@ impl Storage for OssStorage {
             // owned signature or refuses the foreign object; no upload is
             // initiated, so versioning cannot weaken create-only protection.
             ExistingObject::Present(_) => CreateEligibility::Eligible,
-            ExistingObject::Missing if request.class != StorageClass::Standard => {
-                CreateEligibility::Ineligible {
-                    reason:
-                        "direct uploads are Standard-only; archive moves use guarded same-key copy"
-                            .into(),
-                }
-            }
             ExistingObject::Missing => match self.versioning_status().await? {
                 VersioningStatus::NeverEnabled => CreateEligibility::Eligible,
                 status => CreateEligibility::Ineligible {
@@ -294,11 +295,9 @@ impl Storage for OssStorage {
         &self,
         request: InitiateRequest<'_>,
     ) -> Result<InitiateResult, StorageError> {
-        if request.class != StorageClass::Standard {
-            return Err(StorageError::Unsupported {
-                message: "direct multipart uploads are restricted to Standard storage".into(),
-            });
-        }
+        // Direct class selection is a capability answer from `prepare_create`;
+        // the engine refuses a class the adapter does not advertise. A region
+        // or account policy rejection is returned as-is, with no fallback.
         let metadata = portable_metadata_headers(request.metadata).map_err(|message| {
             StorageError::Integrity {
                 message: format!("initiate metadata: {message}"),
@@ -307,7 +306,7 @@ impl Storage for OssStorage {
         let response = self
             .client
             .initiate_multipart_upload(&self.bucket, request.key.as_str())
-            .storage_class(OssStorageClass::Standard)
+            .storage_class(storage_class_to_oss(request.class))
             .metadata(metadata)
             .send()
             .await
@@ -489,20 +488,6 @@ impl Storage for OssStorage {
         &self,
         request: TransitionRequest<'_>,
     ) -> Result<TransitionResult, StorageError> {
-        let prefix = self
-            .exclusive_prefix
-            .as_deref()
-            .ok_or_else(|| StorageError::Unsupported {
-                message: "copy transitions require a configured exclusive prefix".into(),
-            })?;
-        if !key_under_prefix(prefix, request.key) {
-            return Err(StorageError::Unsupported {
-                message: format!(
-                    "copy transition key {} is outside the exclusive prefix {prefix}",
-                    request.key
-                ),
-            });
-        }
         if request.class == StorageClass::Standard {
             return Err(StorageError::Unsupported {
                 message: "copy transitions must target a non-Standard class".into(),
@@ -523,10 +508,9 @@ impl Storage for OssStorage {
             .ok_or_else(|| StorageError::Unsupported {
                 message: "copy transitions require a usable source ETag".into(),
             })?;
-        let expected_etag =
-            ETag::parse(expected_etag).map_err(|message| StorageError::Conflict {
-                message: format!("expected source ETag is invalid: {message}"),
-            })?;
+        ETag::parse(expected_etag).map_err(|message| StorageError::Conflict {
+            message: format!("expected source ETag is invalid: {message}"),
+        })?;
         let metadata = portable_metadata_headers(request.metadata).map_err(|message| {
             StorageError::Integrity {
                 message: format!("copy metadata: {message}"),
@@ -553,6 +537,20 @@ impl Storage for OssStorage {
                 message: "source has a version id; refusing a version-addressed transition".into(),
             });
         }
+        // The SDK source `If-Match` must come from this immediately preceding
+        // HEAD, never from a stale persisted identity. The equality check above
+        // also proves the engine's verified snapshot still holds.
+        let current_etag = current
+            .identity
+            .etag
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| StorageError::Unsupported {
+                message: "source HEAD did not return a usable ETag".into(),
+            })?;
+        let current_etag = ETag::parse(current_etag).map_err(|message| StorageError::Conflict {
+            message: format!("source HEAD ETag is invalid: {message}"),
+        })?;
         if current.class == request.class {
             return Err(StorageError::Conflict {
                 message: "source is already in the requested target class".into(),
@@ -594,20 +592,43 @@ impl Storage for OssStorage {
                 &self.bucket,
                 request.key.as_str(),
             )
-            .source_etag_match(expected_etag)
+            .source_etag_match(current_etag)
             .replace_metadata(metadata)
             .storage_class(storage_class_to_oss(request.class));
         // Deliberately no `x-oss-forbid-overwrite` here: this is a same-key
-        // transition, and that header would reject the copy itself. The source
-        // ETag condition plus the external exclusive prefix are the guard.
+        // transition, and that header would reject the copy itself. The fresh
+        // source ETag condition is the guard. A same-key copy resets the ACL to
+        // the bucket default; the engine only reaches this path for an
+        // app-owned object that never set a custom ACL, so that reset preserves
+        // the known inherited ACL. No Bucket ACL operation is used.
         if let Some(encryption) = encryption.as_ref() {
             copy = copy.server_side_encryption(encryption.clone());
         }
 
-        let response = copy
-            .send()
-            .await
-            .map_err(|error| map_error(Some(request.key), None, error))?;
+        let response = copy.send().await.map_err(|error| {
+            // OSS may reject a same-key copy whose source redundancy/class
+            // combination is unsupported (for example ZRS -> DeepColdArchive).
+            // A 4xx with a storage-class/redundancy code is a definitive
+            // rejection before the mutation; surface it instead of turning it
+            // into an ambiguous retry. No fallback is attempted.
+            if let SdkError::Service(service) = &error {
+                let unsupported_class = !service.may_have_applied
+                    && (400..500).contains(&service.http_status)
+                    && service.code.as_deref().is_some_and(|code| {
+                        let code = code.to_ascii_lowercase();
+                        code.contains("storageclass")
+                            || code.contains("redundancy")
+                            || code.contains("notsupported")
+                    });
+                if unsupported_class {
+                    return StorageError::Unsupported {
+                        message: "OSS refused the same-key copy for this storage class or redundancy; no fallback was attempted"
+                            .into(),
+                    };
+                }
+            }
+            map_error(Some(request.key), None, error)
+        })?;
         let etag = response.etag.ok_or_else(|| StorageError::Integrity {
             message: "CopyObject response did not include an ETag".into(),
         })?;

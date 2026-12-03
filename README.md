@@ -1,20 +1,27 @@
 # ObjPort
 
-ObjPort is an early-stage native macOS app for batch-uploading camera RAW files
-to Alibaba Cloud OSS. The upload path writes to Standard storage and verifies
-object integrity. It can then move verified objects to Deep Cold Archive, either
-as an explicit manual batch or, optionally, automatically after verification.
-ObjPort does not create or change OSS lifecycle rules.
+ObjPort is an early-stage native macOS app for browsing Alibaba Cloud OSS and
+archiving camera RAW files. Its default upload path writes to Standard storage,
+verifies the object, and can then move verified objects to a colder class. The
+product also defines manual class-changing copy, restore, download, and delete
+actions on an explicit selection.
+
+ObjPort does not create, delete, or configure buckets. It does not change
+bucket versioning, lifecycle rules, ACLs, or other bucket settings, and it does
+not generate signed URLs. The layout-C browser and multi-connection UI are still
+being implemented; this is not a stable release.
 
 ## Status
 
 The core engine, native OSS adapter, GPUI app, and production app-to-engine
 bridge are connected in one Cargo workspace for a local trial. No packaged build
-or release exists; this is not a stable release.
+or release exists.
 
 Validation so far is offline. The workspace builds, the headless tests pass, and
 the adapter is exercised against synthetic loopback servers. No real OSS request,
-live price check, or manual macOS GUI session has been performed.
+live price check, real credential, Keychain prompt, or manual macOS GUI session
+has been performed. Billing figures are arithmetic estimates, not a bill or a
+billing validation.
 
 **In place**
 
@@ -23,27 +30,51 @@ live price check, or manual macOS GUI session has been performed.
   part upload with retries, conditional storage-class transitions, and a durable
   SQLite manifest.
 - `crates/oss` (`objport-oss`): the Alibaba Cloud OSS adapter over the audited
-  `oss-native-sdk` v0.1.0. It implements Standard multipart uploads, `HEAD`
-  reconciliation, and guarded same-key `CopyObject` transitions. Create-only
-  completion requires a bucket that has never enabled versioning. It performs no
-  `ListObjects` discovery, lifecycle change, or object deletion.
-- `crates/app` (`objport-app`): the macOS GPUI front end with folder scanning,
-  validated non-secret settings, Keychain-backed secret storage, upload controls,
-  conflict handling, verification status, and manual or opt-in automatic
-  archiving. `launch()` wires the production bridge to the core engine and OSS
-  adapter.
+  `oss-native-sdk` v0.1.0. The existing upload slice implements Standard
+  multipart uploads, `HEAD` reconciliation, and guarded same-key `CopyObject`
+  transitions. The broader SDK data-plane slice is the intended transport for
+  the browsing and manual operations described below; it is the Task 1
+  expansion of the audited SDK, pinned by revision, and those app paths are
+  still being wired and are not claimed as verified.
+- `crates/app` (`objport-app`): the macOS GPUI front end with local scanning,
+  validated non-secret settings, Keychain-backed secret storage, conflict
+  handling, verification status, and manual or opt-in automatic archiving.
+  `launch()` wires the production bridge to the core engine and OSS adapter.
 
-**Not yet available or verified**
+**In progress or not verified**
 
-- No real OSS request, live price, or bill. Tests use synthetic credentials and
-  local loopback servers; all billing figures remain paper estimates.
+- Browse listing of buckets and object folders. It is read-only and is being
+  wired to the SDK data plane.
+- Multiple native connection profiles and the connection tree.
+- Manual class-changing copy, restore, download, and delete flows, including
+  progress, receipts, and the caveats below. Manual class change currently
+  accepts only an object this app uploaded and verified; other selected objects
+  are skipped.
+- Direct-to-class and existing-lifecycle-rule upload modes.
+- The multi-connection local settings format and its versioned reset/fallback
+  behavior.
+
+**Not available**
+
+- No Bucket control plane: no bucket create/delete, versioning change, lifecycle
+  edit, ACL/CORS/logging/tagging change, or other bucket administration.
+- No signed URLs, public share links, or credential-bearing object links.
+- No same-key class change for an object this app did not upload in the current
+  OSS adapter. Such objects are skipped with a visible, non-secret reason and
+  left unchanged; this is a known class-change scope gap, not a claim that all
+  external objects are supported for class change.
+- No real OSS request, live price, bill, or live Keychain test. Tests use
+  synthetic credentials and local loopback servers.
 - No manual macOS GUI smoke test. The window is compile-validated only; behavior
   tests are headless.
-- No remote object discovery: `ListObjects` is not implemented, so Browse cannot
-  list bucket contents. Work starts from a locally scanned folder and the local
-  manifest.
-- No public source push, packaged build, public binary, or tagged release. This
-  is a trial build, not a stable release.
+- No packaged build, public binary, or tagged release.
+
+The HTML files under `design/layout-c/`, any demo fixtures, and the app's
+development-only demo feature are development/review artifacts only. Demo data
+must not ship in a release build, and its sample connections, buckets, objects,
+restore states, and receipts are not real. Design drafts may also show controls
+the build does not support, such as creating a bucket or choosing an
+S3-compatible provider; neither is implemented.
 
 ## Local build
 
@@ -56,21 +87,241 @@ cargo run --locked -p objport-app
 The app targets macOS and requires Rust 1.89 or newer. The command starts the
 GUI; no manual GUI run was part of the validation above.
 
-The workspace uses a local path dependency, so the SDK directory must already
-exist as a sibling. From this repository root the expected location is
-`../alibabacloud-oss`:
+The workspace pins the audited `oss-native-sdk` v0.1.0 SDK to the
+squash-merged main revision `da79e2bf693603c0e1f931143cbdb1be0aa68621` in its
+GitHub repository, as declared by `crates/oss/Cargo.toml`. Cargo fetches that
+exact revision; there is no mutable sibling checkout and no public registry
+release is claimed. Offline checks from the workspace root are
+`cargo check --locked -p objport-app` and `cargo test --locked`.
 
-```text
-<parent>/
-  ObjPort/                 this repository and workspace root
-  alibabacloud-oss/       audited `oss-native-sdk` v0.1.0
-```
+## Connections and browse
 
-`crates/oss/Cargo.toml` refers to
-`../../../alibabacloud-oss` and requires `version = "=0.1.0"`. Cargo resolves that local
-directory, not a registry or public release; no public SDK release is claimed.
-Offline checks from the workspace root are `cargo check --locked -p objport-app`
-and `cargo test --locked`.
+ObjPort is designed for multiple native Alibaba Cloud OSS connection profiles.
+A profile keeps its display name, region, endpoint choice, and access key ID
+locally; the access key secret goes only to the macOS Keychain. Profiles can be
+connected independently, and the browse tree can show each connected account's
+buckets and object folders. A profile may opt into the transfer-acceleration
+host; it is separately billed and remains off by default. Only Alibaba Cloud OSS
+is supported in this build; the S3-compatible provider shown in design drafts is
+not implemented.
+
+Browsing is read-only. It lists buckets and object prefixes with delimiter and
+pagination support, so nested folders are shown as folders rather than as one
+flat list. A failed or truncated page must be visible as an error or an
+incomplete page; it must never be rendered as an empty bucket.
+
+**Restricted RAM and a manual bucket path.** A RAM principal may be allowed to
+read one bucket but not list all buckets. In that case Browse can use a manually
+entered bucket name and region instead of bucket discovery. A denied
+`ListBuckets` is shown as a readable error with any available
+`RequestId`/`HostId`/`Code`/`EC`; it is not converted into an empty result. A
+wrong region or bucket name is also an explicit error, not an empty list.
+
+**No Bucket control plane.** Browse does not create, delete, or configure
+buckets, and it does not change versioning, lifecycle, ACL, encryption, tags,
+logging, or other bucket settings. If a bucket has an existing lifecycle rule,
+ObjPort can observe its effect only through object metadata and `HEAD`; it never
+creates or edits that rule.
+
+**No signed URLs.** ObjPort does not generate pre-signed URLs, share links, or
+public object URLs. Any copy-address or copy-path action copies an unsigned
+reference (for example an `oss://bucket/key` path), not a credential-bearing
+link. Logs and diagnostics never include signed URL query strings.
+
+## Upload, verify, and archive
+
+The default upload path is Standard multipart with 8 MiB parts and 4 concurrent
+parts (both adjustable within the app's limits). A completed upload is
+reconciled with `HEAD` against local size, metadata, SHA-256, and CRC64/XZ
+records. `ETag` is not a content MD5, and a missing CRC64 is not a pass.
+
+**Same name, no overwrite.** Uploads never silently overwrite an existing key.
+A same-name object is shown as a conflict and is skipped or auto-renamed with a
+unique key; it is not replaced. Multipart completion sends
+`x-oss-forbid-overwrite: true`, and a 409 `FileAlreadyExists` response is a
+conflict, not success. The create-only guarantee is valid only for a bucket
+that has never enabled versioning. The only same-key replacement is an
+explicitly confirmed class-changing copy, described below.
+
+**Never-versioned uploads and class conversion.** Before an upload or a
+class-changing copy, ObjPort requires `GetBucketVersioning` to show no
+`Status`, meaning versioning has never been enabled. For an upload, it checks
+before the upload starts and again immediately before multipart completion. `Enabled`
+or `Suspended` is a hard refusal for uploads and class-changing copies; those
+operations do not fall back to version IDs or delete markers. A current-key
+delete is not gated by this preflight and is described below. Read-only
+browsing remains read-only.
+
+Part receipts are kept in the durable local manifest as `uploadId -> partNumber
+-> ETag/size/CRC64`; the completion list is built from those local records, not
+from `ListParts`. `ListParts` is used only for reconciliation after a resume,
+and no remote value becomes a success receipt by itself.
+
+**Supported upload modes.** ObjPort's upload model defines three explicit modes.
+The first is the default; the other two remain in progress until their UI path
+is verified:
+
+1. **Standard first, then app-driven conversion (default).** Upload to Standard,
+   verify with `HEAD`, then change class only after verification and explicit
+   confirmation (or the opt-in automatic rule below).
+2. **Direct upload to the selected storage class.** The target class is applied
+   at upload time, then the object is still verified with `HEAD`. The same
+   no-overwrite and never-versioned rules apply.
+3. **Existing bucket lifecycle rule.** ObjPort uploads to Standard and does not
+   create or modify the lifecycle rule. It never reports the colder class until
+   a `HEAD` response shows it. Lifecycle timing and charges remain the bucket
+   owner's configuration.
+
+**Automatic versus manual conversion.** Automatic post-verification archiving is
+opt-in and applies only to objects this app uploaded and verified. Manual
+restore, download, and delete may target any selected object that the operation
+supports, including objects not uploaded by this app, but only after explicit
+confirmation. A manual class change is intended to follow the same rule for any
+explicitly confirmed supported object; in the current OSS adapter, however,
+only a verified object this app uploaded is accepted. Other selected objects
+are skipped with a visible reason and left unchanged, because a same-key copy
+cannot prove or atomically preserve their object ACL and custom metadata and a
+`HEAD` ETag does not compare those values. This is a known adapter scope gap,
+not a claim that all external objects work for class change. That restriction
+applies only to class change; restore, download, and delete do not require the
+object to have been uploaded by this app. No manual action widens into an
+unselected object or an automatic retry.
+
+**Copy safety.** A class-changing same-key copy is attempted only after a fresh
+`HEAD` of the source returns a usable ETag; that fresh ETag is sent as
+`x-oss-copy-source-if-match` on the `CopyObject` request. A stale or
+stored ETag from an earlier step is not reused. If the object is missing, its
+identity changed, or its size exceeds the conservative
+1,000,000,000-byte same-key limit, the copy is refused and the object remains in
+its current class. ObjPort does not fall back to multipart copy.
+
+The fresh ETag condition detects a changed source; it is not a destination
+compare-and-swap, so another writer could still replace the same key. ObjPort
+does not claim atomicity. `x-oss-forbid-overwrite` is deliberately not sent on
+this same-key copy because it would reject the copy itself; it remains mandatory
+on multipart completion. After the copy, a `HEAD` must confirm the destination's
+identity, storage class, size, and expected metadata. `CopyObject` does not
+guarantee CRC64; a missing CRC64 is not a pass. For an object this app uploaded,
+success must rest on the expected SHA-256/metadata; the adapter's class-change
+path currently accepts only such an app-verified object and skips others, so
+ObjPort does not locally verify content for an object it did not upload. An
+ambiguous response is not success.
+
+## Manual class change, restore, download, and delete
+
+Manual actions apply only to the current explicit selection after confirmation.
+Restore, download, and delete are available for any selected object that the
+operation supports; they are not limited to objects this app uploaded. Class
+change has the additional adapter limitation described below. For an object
+without local upload records, ObjPort shows remote values such as `HEAD` size,
+class, ETag, and CRC64, and does not claim that a local SHA-256 receipt exists.
+
+**Copy / change class.** This is the same-key copy described above. It is a
+same-key replacement by design, so confirmation is required, the size limit
+applies, and a post-copy `HEAD` is required. It does not detach, rename, or
+preserve a version. Objects above the limit are refused and remain in their
+current class. The current OSS adapter also requires a verified object this app
+uploaded and skips other selected objects, including external objects not
+uploaded by this app, with a visible reason, because a same-key copy cannot
+prove or atomically preserve their object ACL and custom metadata; that skip is
+the known scope gap, not a general requirement that manual actions use only
+app-uploaded objects.
+
+**Restore.** `RestoreObject` requests a temporary copy; it does not change the
+object's storage class. Restore requests, restored capacity, the temporary
+Standard copy, and any download traffic can each be billed separately. Deep
+Cold Archive restore normally takes about 12 hours at high priority or 48 hours
+at standard priority, but those are typical values, not an SLA. ObjPort must
+show a requested/in-progress state until a read-only `HEAD` confirms the object
+is readable, and it must not show "restored" merely because the request was
+accepted. A restored copy expires.
+
+**Download.** Download is allowed only when the object is currently readable
+(for example, it is in Standard or a restore copy is available). Transfers use a
+normal authenticated GET and support pause/resume with HTTP Range where the
+server allows it. The app checks the byte count and, when present, CRC64; for its
+own uploads it can also compare the local SHA-256. A missing checksum is not a
+pass, and an interrupted transfer is not a completed download. Download traffic
+can be billed as internet egress. No signed URL is created for the transfer.
+
+**Quiet or batch delete.** Delete operates on the current key and is not gated
+by a `GetBucketVersioning` preflight. In a bucket that has never enabled
+versioning, the selected objects are permanently removed: there is no recycle
+bin, no version recovery, and no undo. In a versioned bucket, a delete without
+a `versionId` creates a delete marker for the current object and leaves
+historical versions untouched; ObjPort never sends a `versionId`, so it does not
+delete a specific historical version. Deleting an archived object before the
+180-day minimum-storage period can incur an early-deletion charge, and retained
+versions can continue to incur storage charges.
+
+ObjPort requests verbose per-key results for a batch delete. Only keys OSS
+explicitly lists as deleted are confirmed; a key missing from the response is
+unconfirmed, not a success, and a quiet response leaves every key in the batch
+unconfirmed. Earlier batch receipts are kept if a later batch fails; a failed,
+interrupted, or ambiguous batch is not retried automatically, and keys after it
+are left unattempted. A truncated, unparsable, or ambiguous response stays
+unknown and is never shown as success. Delete never applies to objects outside
+the confirmed selection.
+
+## Local configuration and secrets
+
+Non-secret settings live under `~/Library/Application Support/ObjPort/` in
+`connections.json`, written atomically with mode `0600`. The file holds the
+profile version, connection profiles, region, endpoint choice, manual bucket
+entries, transfer preferences, language/theme, and favorites; it never holds an
+access key secret.
+
+The profile file carries an explicit version marker. A missing, unreadable,
+malformed, old-version, or semantically invalid profile is loaded as an empty
+default profile, and the load outcome is reported; the damaged file is left
+untouched until the operator saves. This is a local fallback, not a silent
+rewrite and not a cloud restore. The multi-connection module deliberately does
+not read or edit the previous single-connection `settings.json`; retiring or
+importing that legacy file remains an explicit integration decision.
+
+An endpoint is derived from the selected region by default; a custom endpoint
+is an explicit override. A custom endpoint must be a plain host or URL, and
+paths, userinfo, queries, and fragments are rejected so a pasted signed URL
+cannot put secret material into the configuration file. The raw custom endpoint
+is still treated as configuration, not a secret, and is not written to
+diagnostics.
+
+Access key secrets are stored only in the macOS Keychain as generic-password
+items keyed by access key ID. Multiple connection profiles that use the same
+access key share one Keychain item; deleting one profile must not remove a
+secret another profile still uses. Deleting the last profile that references an
+access key removes the item. Keychain work runs off the UI thread, secrets are
+zeroized and redacted, and tests use an in-memory store only.
+
+## RAM permissions
+
+Grant only the operations the selected connection needs. The action names below
+are indicative; confirm the current names and resource scope on the official
+OSS/RAM pages before granting anything. Some OSS operations are covered by a
+single broader RAM action, so the official RAM policy page is authoritative.
+
+| OSS operation | RAM action | Used for |
+| --- | --- | --- |
+| `ListBuckets` (`GetService`) | `oss:ListBuckets` | Read-only bucket discovery; optional when a manual bucket path is used. |
+| `ListObjectsV2` | `oss:ListObjects` | Read-only browse of prefixes, folders, and pages. |
+| `GetBucketVersioning` | `oss:GetBucketVersioning` | Refuse an upload or class-changing copy when the bucket has ever enabled versioning; delete does not call it. |
+| `HeadObject` | `oss:GetObject` | Fresh source identity, upload verification, restore status, and post-copy checks. |
+| `GetObject` | `oss:GetObject` | Download of a readable object or restored copy. |
+| `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload` | `oss:PutObject` | Default Standard multipart upload. |
+| `PutObject` | `oss:PutObject` | Optional direct-to-class upload. |
+| `ListParts` | `oss:ListParts` | Part reconciliation after a resume; not the source of the completion list. |
+| `AbortMultipartUpload` | `oss:AbortMultipartUpload` | Discarding an incomplete multipart attempt. |
+| `CopyObject` | `oss:GetObject`, `oss:PutObject` | Same-key class-changing copy. |
+| `RestoreObject` | `oss:RestoreObject` | Manual restore of an archived object. |
+| `DeleteObject`, `DeleteMultipleObjects` | `oss:DeleteObject` | Manual delete, including quiet/batch delete. |
+
+ObjPort does not need `oss:PutBucketLifecycle`, `oss:PutBucketVersioning`,
+`oss:PutBucketAcl`, or `oss:DeleteBucket`; no bucket-administration path is
+implemented. A restricted RAM principal that cannot call `ListBuckets` can still
+use a manually entered bucket path with the object-level actions it is granted.
+If a source object is KMS-encrypted, the same-key `CopyObject` also needs
+`kms:GenerateDataKey` and `kms:Decrypt` according to the official page; an
+unencrypted or AES256-only object does not.
 
 ## Lowest-risk first trial
 
@@ -78,72 +329,72 @@ Start with a dedicated bucket that has never enabled versioning, uses LRS, and
 sits in a region that supports Deep Cold Archive. Keep it dedicated: do not share
 it with other tools, and do not enable versioning later.
 
-**Bucket and versioning.** Create the bucket for this trial and choose LRS; Deep
-Cold Archive has no ZRS option. The create-only guarantee sends
-`x-oss-forbid-overwrite`, which OSS honors only when versioning has never been
-enabled. The adapter reads `GetBucketVersioning` before a new upload and again
-immediately before completion; an enabled or suspended bucket is refused. See
-[the OSS reference](docs/aliyun-oss-reference.md) for the current Deep Cold
+Keep automatic conversion off for the first run. Upload and verify, review the
+result, then use the manual action. Objects larger than 1,000,000,000 bytes stay
+in Standard and are shown as skipped; ObjPort does not silently switch to
+multipart copy. Do not create or change a lifecycle rule as part of this test.
+See [the OSS reference](docs/aliyun-oss-reference.md) for the current Deep Cold
 Archive region list. This README does not pin regions or live prices.
-
-**Alibaba Cloud RAM permissions.** Grant only the operations the code calls:
-
-| OSS operation | RAM action | Used for |
-| --- | --- | --- |
-| `GetBucketVersioning` | `oss:GetBucketVersioning` | Read-only bucket query; two reads on a normal new-object path: preflight and immediately before complete. |
-| `HeadObject` | `oss:GetObject` | Preflight, post-complete verification, retries, and transition checks. |
-| `InitiateMultipartUpload`, `UploadPart`, `CompleteMultipartUpload` | `oss:PutObject` | Every new object. The single-request `PutObject` is not used. |
-| `ListParts` | `oss:ListParts` | Part reconciliation before upload and on resume. |
-| `AbortMultipartUpload` | `oss:AbortMultipartUpload` | Restarting an incomplete attempt only. |
-| `CopyObject` | `oss:GetObject`, `oss:PutObject` | Same-key archive transition, source read and destination write. |
-
-Scope bucket-level actions to the trial bucket and object actions to the trial
-prefix. No `oss:DeleteObject`, `oss:PutBucketLifecycle`,
-`oss:PutBucketVersioning`, or `oss:ListObjects` action is used or needed.
-`AbortMultipartUpload` discards only an incomplete multipart attempt; it does not
-delete a completed object. These are the only OSS operations in the adapter.
-The action names come from the official OSS documentation; none was tested
-against a live bucket. If a source object is KMS-encrypted, the same-key `CopyObject`
-also needs `kms:GenerateDataKey` and `kms:Decrypt` per the official page. An
-unencrypted or AES256-only trial does not.
-
-**Archive path.** Keep automatic archive off for the first run. The default is
-to upload and verify, review the result, then use the manual batch archive
-action. Automatic archive is opt-in and uses the same verified-only rule.
-Objects larger than 1,000,000,000 bytes stay in Standard and are shown as
-skipped. ObjPort does not silently fall back to a multipart copy.
-
-**Exclusive prefix.** Archive conversion is attempted only when a prefix is
-configured. You must also assert that an external control (bucket policy, IAM,
-or equivalent) enforces exclusive writes under it; ObjPort cannot verify that
-control. The adapter sends `x-oss-copy-source-if-match` on the same-key copy.
-That condition detects a changed source ETag; it is not a destination
-compare-and-swap, so another writer could still replace the same key. Without
-the external guarantee, ObjPort refuses the transition.
 
 ## Design commitments
 
-- **Standard first:** every object is uploaded to Standard storage.
+- **Read-only browsing:** bucket and object discovery never mutates bucket or
+  object state.
+- **No Bucket control plane:** no bucket create/delete/configure, no versioning,
+  lifecycle, ACL, encryption, tag, logging, or CORS administration.
+- **No signed URLs:** no pre-signed or public object links, and no
+  credential-bearing paths in logs.
+- **Standard first by default:** the default path uploads to Standard and then
+  verifies before an app-driven conversion. Direct-to-class and existing
+  lifecycle-rule modes are explicit alternatives.
 - **Integrity verification:** a completed upload is reconciled with `HEAD`
-  against local size, metadata, and checksum records. ETag is not treated as a
+  against local size, metadata, and checksum records. `ETag` is not treated as a
   content MD5, and a missing CRC64 is not a pass.
-- **Verified archiving:** manual batch archiving and optional automatic
-  archiving after verification share one queue and one rule set. Manual mode
-  never transitions objects on its own, and objects above the conservative
-  same-key copy limit stay in Standard.
-- **Fail closed:** unknown or ambiguous states never become `Archived` or
-  success.
-- **No lifecycle configuration:** archiving is driven by this application, not
-  by bucket lifecycle rules.
+- **Never-versioned uploads and class conversion:** a bucket that has ever
+  enabled versioning is refused for uploads and class-changing copies. Delete
+  is a current-key operation and does not require `oss:GetBucketVersioning`.
+- **No overwrite:** a same-name object is a conflict, skipped or auto-renamed;
+  multipart completion remains create-only with `x-oss-forbid-overwrite`.
+- **Verified automatic, confirmed manual:** automatic archiving applies only to
+  objects this app uploaded and verified. Manual restore, download, and delete
+  apply only to an explicit confirmed selection of supported objects. Manual
+  class change is intended for any explicitly confirmed supported object, but
+  the current OSS adapter accepts only app-verified uploaded objects and skips
+  others with a visible reason while ACL/custom-metadata preservation cannot be
+  proven by the same-key copy and HEAD ETag.
+- **Fresh HEAD before copy:** the current source ETag is read immediately before
+  the copy; it is a source-change check, not a destination CAS.
+- **Fail closed:** unknown or ambiguous states never become `Archived`, a
+  verified object, a completed download, or a successful delete.
+- **Local settings, Keychain secrets:** non-secret configuration stays local and
+  secrets never enter the settings file or logs.
 - **No real cloud in tests:** tests and cost estimates use no real credentials
-  and send no OSS requests; billing figures are paper estimates.
+  and send no OSS requests. Estimates count request paths at recorded Hangzhou
+  example rates; capacity, restore, temporary-copy, egress, acceleration, taxes,
+  and a real bill are not validated.
+- **SDK data plane:** the audited `oss-native-sdk` v0.1.0 slice is the chosen SDK.
+  Its Task 1 data-plane expansion, pinned by git revision, is the transport for
+  browse/list, download, copy, restore, and delete; app wiring and verification
+  remain in progress. ObjPort owns policy, confirmations, and local receipts;
+  it does not add a second cloud SDK or a community-crate fallback.
+- **Demos are development-only:** design HTML, the app's development-only demo
+  feature, and sample content are not shipped in a release and are not evidence
+  of a real connection, transfer, or receipt.
 
 ## Documentation
 
 - [Alibaba Cloud OSS reference](docs/aliyun-oss-reference.md): API semantics,
-  integrity, billing, Deep Cold Archive facts, and project policy.
+  integrity, billing rules, Deep Cold Archive facts, and project policy, with
+  links to official public pages.
 - [Alibaba Cloud OSS REST API index](docs/aliyun-oss-api.md): field-level
   request and response reference with links to the official public pages.
+
+Use the official Alibaba Cloud pages linked from these documents as the source
+of truth. In-app help and guides should point to official Alibaba Cloud pages
+only. `docs/aliyun-oss-api/` contains third-party official Chinese snapshots; it
+is excluded from public commits, is not a public guide, and must not be
+modified, moved, or deleted. Design files and internal reports are not product
+documentation.
 
 ## License
 

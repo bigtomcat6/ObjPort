@@ -278,7 +278,13 @@ async fn prepare_create_requires_positive_never_versioned_and_maps_capabilities(
     assert!(prepared.capabilities.checksums.crc64_xz);
     assert_eq!(
         prepared.capabilities.direct_classes,
-        vec![StorageClass::Standard]
+        vec![
+            StorageClass::Standard,
+            StorageClass::Ia,
+            StorageClass::Archive,
+            StorageClass::ColdArchive,
+            StorageClass::DeepColdArchive,
+        ]
     );
     let transition = prepared.capabilities.transition.unwrap();
     assert!(transition.same_key);
@@ -539,6 +545,68 @@ async fn initiate_and_upload_part_send_metadata_and_map_crc64_with_quoted_etag()
     assert!(requests[1].path().contains("partNumber=1"));
     assert!(requests[1].path().contains("uploadId=upload-1"));
     assert_eq!(requests[1].body, b"part-one");
+}
+
+#[tokio::test]
+async fn initiate_direct_deep_cold_sends_the_requested_class_without_fallback() {
+    let initiate = r#"<InitiateMultipartUploadResult>
+  <Bucket>objport-loopback-bucket</Bucket>
+  <Key>library%2Fraw%2Fa.NEF</Key>
+  <UploadId>upload-1</UploadId>
+  <EncodingType>url</EncodingType>
+</InitiateMultipartUploadResult>"#;
+    let server = mock(vec![ok(&[("x-oss-request-id", "init-1")], initiate)]).await;
+    let storage = adapter(&server);
+
+    let initiated = storage
+        .initiate_multipart(InitiateRequest {
+            key: &key(),
+            class: StorageClass::DeepColdArchive,
+            metadata: &portable(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(initiated.upload_id, "upload-1");
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method(), "POST");
+    assert_eq!(
+        requests[0].header("x-oss-storage-class"),
+        Some("DeepColdArchive")
+    );
+    assert_eq!(requests[0].header("x-oss-meta-sha256"), Some(SHA256));
+}
+
+#[tokio::test]
+async fn copy_transition_surfaces_a_definitive_storage_class_rejection() {
+    let server = mock(vec![
+        head_response(&[("x-oss-server-side-encryption", "AES256")]),
+        response(
+            "400 Bad Request",
+            &[("x-oss-request-id", "copy-reject")],
+            "<Error><Code>InvalidStorageClass</Code></Error>",
+        ),
+    ])
+    .await;
+    let storage = adapter(&server);
+
+    let error = storage
+        .copy_transition(TransitionRequest {
+            key: &key(),
+            class: StorageClass::DeepColdArchive,
+            expected: &ObjectIdentity {
+                etag: Some("\"SRCETAG\"".into()),
+                version_id: None,
+            },
+            metadata: &portable(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(error, StorageError::Unsupported { .. }));
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method(), "PUT");
 }
 
 #[tokio::test]
@@ -937,39 +1005,22 @@ async fn copy_transition_sends_source_etag_metadata_class_and_preserved_encrypti
 }
 
 #[tokio::test]
-async fn copy_transition_without_exclusive_prefix_is_refused_before_io() {
-    let server = mock(vec![]).await;
-    let storage = OssStorage::new(
-        OssConfig::new(BUCKET, REGION).with_endpoint(server.endpoint.clone()),
-        Credentials::new("synthetic-access-key-id", "synthetic-secret"),
-    )
-    .unwrap();
-
-    let error = storage
-        .copy_transition(TransitionRequest {
-            key: &key(),
-            class: StorageClass::ColdArchive,
-            expected: &ObjectIdentity {
-                etag: Some("\"SRCETAG\"".into()),
-                version_id: None,
-            },
-            metadata: &portable(),
-        })
-        .await
-        .unwrap_err();
-    assert!(matches!(error, StorageError::Unsupported { .. }));
-    assert!(storage.target().scope().contains("cn-hangzhou"));
-    assert!(server.requests.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn copy_transition_refuses_keys_outside_the_prefix() {
-    let server = mock(vec![]).await;
+async fn copy_transition_accepts_an_app_owned_key_outside_the_legacy_prefix() {
+    let copy_body = r#"<CopyObjectResult>
+  <ETag>"NEW-ETAG"</ETag>
+  <LastModified>2018-12-28T09:41:56.000Z</LastModified>
+</CopyObjectResult>"#;
+    let server = mock(vec![
+        head_response(&[("x-oss-server-side-encryption", "AES256")]),
+        ok(&[("x-oss-server-side-encryption", "AES256")], copy_body),
+    ])
+    .await;
     let storage = adapter(&server);
 
-    let error = storage
+    let outside = ObjectKey::new("elsewhere/a.NEF").unwrap();
+    storage
         .copy_transition(TransitionRequest {
-            key: &ObjectKey::new("elsewhere/a.NEF").unwrap(),
+            key: &outside,
             class: StorageClass::ColdArchive,
             expected: &ObjectIdentity {
                 etag: Some("\"SRCETAG\"".into()),
@@ -978,9 +1029,11 @@ async fn copy_transition_refuses_keys_outside_the_prefix() {
             metadata: &portable(),
         })
         .await
-        .unwrap_err();
-    assert!(matches!(error, StorageError::Unsupported { .. }));
-    assert!(server.requests.lock().unwrap().is_empty());
+        .unwrap();
+
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method(), "PUT");
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use crate::manifest::{
     AttemptStatus, Manifest, ObjectRecord, ObjectSnapshot, ObjectStatus, PartPlan, PartRecord,
     PartStatus, ScanPersist, TransitionReason, UploadAttempt,
 };
-use crate::scan::{FileFingerprint, ScanPlanner};
+use crate::scan::{FileFingerprint, ScanPlan, ScanPlanner, SelectedFile};
 use crate::storage::{
     AbortRequest, CompleteRequest, CreateEligibility, ExistingObject, HeadObject, HeadRequest,
     InitiateRequest, ListPartsRequest, ObjectKey, PartInfo, PortableMetadata, PrepareRequest,
@@ -44,14 +44,18 @@ pub struct EngineConfig {
     pub max_retries: u32,
     pub retry_base_delay: Duration,
     pub retry_max_delay: Duration,
-    /// Default upload class. `Standard` is the project default; direct archive
-    /// classes are allowed when the adapter advertises them.
+    /// Default upload class used by [`Engine::scan`] and by the legacy
+    /// [`Engine::upload_key`] entry point. A non-Standard value selects a
+    /// direct upload; explicit callers should prefer [`UploadMode`].
     pub upload_class: StorageClass,
-    /// Optional automatic transition after a verified Standard upload. The
-    /// manual [`Engine::transition_key`] path is used unchanged.
+    /// Default automatic transition target for [`UploadMode::StandardVerify`]
+    /// after a verified Standard upload. Manual transitions use
+    /// [`Engine::transition_key_confirmed`].
     pub auto_transition: Option<StorageClass>,
-    /// Externally enforced exclusive key prefix. Transitions fail closed if
-    /// this is absent; uploads themselves are manifest-scoped.
+    /// Legacy optional key prefix retained for source compatibility.
+    ///
+    /// Transitions no longer require or consult this value. New callers must
+    /// rely on the adapter's guarded copy and explicit app confirmation instead.
     pub exclusive_prefix: Option<String>,
 }
 
@@ -72,7 +76,134 @@ impl Default for EngineConfig {
     }
 }
 
+/// How an upload reaches its durable storage class.
+///
+/// All modes use the same multipart, create-only, per-part CRC64/XZ and
+/// whole-object verification pipeline. The mode only selects the create class
+/// and whether a verified Standard upload may be converted to a target class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UploadMode {
+    /// Upload to Standard, verify integrity, then optionally convert to the
+    /// configured automatic transition target.
+    #[default]
+    StandardVerify,
+    /// Upload directly to the chosen class and verify integrity in that class.
+    /// The class must be advertised by the adapter's `direct_classes`.
+    DirectTarget(StorageClass),
+    /// Upload to Standard and never convert. Use for hot/tiered or external
+    /// data that must not be archived automatically.
+    StandardLifecycle,
+}
+
+/// Options for the extensible upload entry point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UploadOptions {
+    pub mode: UploadMode,
+    /// Optional automatic transition target for [`UploadMode::StandardVerify`].
+    /// `None` falls back to [`EngineConfig::auto_transition`].
+    pub auto_transition: Option<StorageClass>,
+}
+
+impl UploadOptions {
+    pub const fn new(mode: UploadMode) -> Self {
+        Self {
+            mode,
+            auto_transition: None,
+        }
+    }
+}
+
+/// What the application knows about the source object's ACL.
+///
+/// OSS `CopyObject` resets the destination object ACL to the bucket default.
+/// The adapter does not expose object ACL reads. An object this application
+/// uploaded itself never set an ACL, so its inherited bucket-default ACL is
+/// preserved by that reset. An object with any other or unknown ACL provenance
+/// cannot be copied without risking a silent exposure change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionAclKnowledge {
+    KnownInheritedBucketDefault,
+    Unknown,
+}
+
+/// What the application knows about metadata preservation for a copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransitionMetadataKnowledge {
+    /// The source is an app-owned upload whose portable SHA-256 and attempt
+    /// token are compatible with the adapter's explicit REPLACE metadata.
+    PortableMetadataPreserved,
+    Unknown,
+}
+
+/// Explicit app confirmation required before a manual class transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManualTransitionConfirmation {
+    /// The user explicitly selected and confirmed this key/class action.
+    pub user_confirmed: bool,
+    pub acl: TransitionAclKnowledge,
+    pub metadata: TransitionMetadataKnowledge,
+}
+
+impl ManualTransitionConfirmation {
+    /// Confirmation for an object this application uploaded and never assigned
+    /// a custom ACL. Such an object inherits the bucket-default ACL, which is
+    /// also the ACL a same-key copy will produce.
+    pub const fn app_owned_confirmed() -> Self {
+        Self {
+            user_confirmed: true,
+            acl: TransitionAclKnowledge::KnownInheritedBucketDefault,
+            metadata: TransitionMetadataKnowledge::PortableMetadataPreserved,
+        }
+    }
+
+    pub const fn new(
+        user_confirmed: bool,
+        acl: TransitionAclKnowledge,
+        metadata: TransitionMetadataKnowledge,
+    ) -> Self {
+        Self {
+            user_confirmed,
+            acl,
+            metadata,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !self.user_confirmed {
+            return Err(Error::Capability(
+                "manual transitions require explicit user confirmation".into(),
+            ));
+        }
+        if self.acl != TransitionAclKnowledge::KnownInheritedBucketDefault {
+            return Err(Error::Capability(
+                "source ACL is not known to be inherited from the bucket default; a same-key copy would reset it and could broaden exposure".into(),
+            ));
+        }
+        if self.metadata != TransitionMetadataKnowledge::PortableMetadataPreserved {
+            return Err(Error::Capability(
+                "source metadata cannot be preserved by the guarded copy".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl EngineConfig {
+    fn default_upload_options(&self) -> UploadOptions {
+        if self.upload_class == StorageClass::Standard {
+            UploadOptions {
+                mode: UploadMode::StandardVerify,
+                auto_transition: self.auto_transition,
+            }
+        } else {
+            // Preserve the legacy direct-class meaning of `upload_class`.
+            UploadOptions {
+                mode: UploadMode::DirectTarget(self.upload_class),
+                auto_transition: None,
+            }
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         if self.part_size < MIN_PART_SIZE || self.part_size > MAX_PART_SIZE {
             return Err(Error::InvalidInput(format!(
@@ -116,6 +247,12 @@ impl EngineConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ResolvedUpload {
+    class: StorageClass,
+    auto_transition: Option<StorageClass>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScanReport {
     /// All matching RAW files observed in this scan.
@@ -149,6 +286,9 @@ pub struct TransitionReport {
     pub class: StorageClass,
     pub outcome: TransitionOutcome,
     pub crc_after_copy: Option<bool>,
+    /// Optional safe diagnostic for a skipped/non-eligible transition. Never
+    /// contains credentials, signed URLs or provider identifiers.
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,20 +454,43 @@ impl Engine {
         // no network is involved, so it needs no async operation guard.
         let plan = planner.scan(root, prefix)?;
         planner.unique_by_key(&plan)?;
+        self.persist_scan_plan(plan, true)
+    }
+
+    /// Register explicitly selected regular files without the configured RAW
+    /// extension filter.
+    ///
+    /// The native picker may select any file, including extensionless files and
+    /// dotfiles. Unlike [`Engine::scan`], this entry point never walks a
+    /// directory: only the listed files are fingerprinted and registered, so a
+    /// single-file selection cannot sweep in unselected siblings. The same
+    /// durable rules apply: create-only registration, pending-row refresh, and
+    /// no reset of a verified or in-progress row.
+    pub fn scan_selected(&self, prefix: &str, files: &[SelectedFile]) -> Result<ScanReport> {
+        let plan = crate::scan::selected_plan(prefix, files)?;
+        // A direct selection is not a folder scan, so no ScanCompleted event
+        // with a synthetic root is published; newly inserted keys still emit
+        // ObjectRegistered. The report is otherwise identical to a folder scan.
+        self.persist_scan_plan(plan, false)
+    }
+
+    fn persist_scan_plan(&self, plan: ScanPlan, announce_scan: bool) -> Result<ScanReport> {
         let persisted: ScanPersist =
             self.manifest
                 .record_scan(&self.scope(), &plan.entries, self.config.upload_class)?;
         for key in &persisted.inserted {
             self.emit(Event::ObjectRegistered { key: key.clone() });
         }
-        self.emit(Event::ScanCompleted {
-            root: plan.root.clone(),
-            prefix: plan.prefix.clone(),
-            discovered: plan.entries.len(),
-            registered: persisted.inserted.len(),
-            refreshed: persisted.refreshed,
-            known: persisted.known,
-        });
+        if announce_scan {
+            self.emit(Event::ScanCompleted {
+                root: plan.root.clone(),
+                prefix: plan.prefix.clone(),
+                discovered: plan.entries.len(),
+                registered: persisted.inserted.len(),
+                refreshed: persisted.refreshed,
+                known: persisted.known,
+            });
+        }
         Ok(ScanReport {
             discovered: plan.entries.len(),
             registered: persisted.inserted.len(),
@@ -356,16 +519,40 @@ impl Engine {
         lock.lock_owned().await
     }
 
-    /// Upload one key. Different keys upload concurrently; the same key is
-    /// serialized so it is never submitted twice.
+    /// Upload one key using the engine's configured default mode. Different
+    /// keys upload concurrently; the same key is serialized so it is never
+    /// submitted twice.
     pub async fn upload_key(&self, key: &ObjectKey) -> Result<UploadReport> {
+        self.upload_key_with_options(key, self.config.default_upload_options())
+            .await
+    }
+
+    /// Upload one key with an explicit mode. `StandardVerify` still falls back
+    /// to [`EngineConfig::auto_transition`].
+    pub async fn upload_key_with_mode(
+        &self,
+        key: &ObjectKey,
+        mode: UploadMode,
+    ) -> Result<UploadReport> {
+        self.upload_key_with_options(key, UploadOptions::new(mode))
+            .await
+    }
+
+    /// Extensible upload entry point. This is the mode/class-aware API for new
+    /// callers; [`Engine::upload_key`] remains the compatibility entry point.
+    pub async fn upload_key_with_options(
+        &self,
+        key: &ObjectKey,
+        options: UploadOptions,
+    ) -> Result<UploadReport> {
+        let upload = self.resolve_upload(options)?;
         let _slot = self
             .upload_slots
             .acquire()
             .await
             .map_err(|_| Error::Manifest("upload semaphore closed".into()))?;
         let _guard = self.key_guard(key).await;
-        self.upload_locked(key).await
+        self.upload_locked(key, upload).await
     }
 
     /// Resolve a persisted ambiguous complete or transition using HEAD only.
@@ -373,16 +560,114 @@ impl Engine {
     pub async fn reconcile(&self, key: &ObjectKey) -> Result<ObjectSnapshot> {
         let _guard = self.key_guard(key).await;
         // Explicit reconciliation is HEAD-only: it never dispatches a copy.
-        self.reconcile_locked(key, false).await
+        self.reconcile_locked(key, None, None).await
     }
 
+    /// Reconcile an ambiguous direct-target upload when the class used for the
+    /// create is not the scan-time `desired_class`. HEAD-only; never replays
+    /// Complete or a copy.
+    pub async fn reconcile_with_upload_class(
+        &self,
+        key: &ObjectKey,
+        class: StorageClass,
+    ) -> Result<ObjectSnapshot> {
+        let _guard = self.key_guard(key).await;
+        self.reconcile_locked(key, None, Some(class)).await
+    }
+
+    /// Read adapter capabilities without mutating provider state. Target-class
+    /// choices for upload modes and transitions must come from this answer.
+    pub async fn capabilities(
+        &self,
+        key: &ObjectKey,
+        size: u64,
+    ) -> Result<crate::storage::StorageCapabilities> {
+        let prepared = self
+            .storage
+            .prepare_create(PrepareRequest {
+                key,
+                size,
+                class: StorageClass::Standard,
+            })
+            .await?;
+        Ok(prepared.capabilities)
+    }
+
+    /// Compatibility manual transition entry point. Existing app call sites
+    /// are explicit user actions for an app-owned object, so they are treated
+    /// as confirmed. New callers should use
+    /// [`Engine::transition_key_confirmed`] to pass the confirmation context.
     pub async fn transition_key(
         &self,
         key: &ObjectKey,
         class: StorageClass,
     ) -> Result<TransitionReport> {
+        self.transition_key_confirmed(
+            key,
+            class,
+            ManualTransitionConfirmation::app_owned_confirmed(),
+        )
+        .await
+    }
+
+    /// Manual class transition. The key may be any app-registered, verified,
+    /// app-owned object; the legacy prefix boundary is not consulted. The
+    /// confirmation must affirm that the user selected this action and that the
+    /// source ACL/metadata provenance is safe for a same-key copy.
+    pub async fn transition_key_confirmed(
+        &self,
+        key: &ObjectKey,
+        class: StorageClass,
+        confirmation: ManualTransitionConfirmation,
+    ) -> Result<TransitionReport> {
+        confirmation.validate()?;
         let _guard = self.key_guard(key).await;
         self.transition_locked(key, class).await
+    }
+
+    fn resolve_upload(&self, options: UploadOptions) -> Result<ResolvedUpload> {
+        match options.mode {
+            UploadMode::StandardVerify => {
+                let target = options.auto_transition.or(self.config.auto_transition);
+                if target == Some(StorageClass::Standard) {
+                    return Err(Error::InvalidInput(
+                        "automatic transition target must not be Standard".into(),
+                    ));
+                }
+                Ok(ResolvedUpload {
+                    class: StorageClass::Standard,
+                    auto_transition: target,
+                })
+            }
+            UploadMode::DirectTarget(class) => {
+                if class == StorageClass::Standard {
+                    return Err(Error::InvalidInput(
+                        "direct target mode requires a non-Standard class; use StandardVerify or StandardLifecycle"
+                            .into(),
+                    ));
+                }
+                if options.auto_transition.is_some() {
+                    return Err(Error::InvalidInput(
+                        "direct target mode does not perform a second class conversion".into(),
+                    ));
+                }
+                Ok(ResolvedUpload {
+                    class,
+                    auto_transition: None,
+                })
+            }
+            UploadMode::StandardLifecycle => {
+                if options.auto_transition.is_some() {
+                    return Err(Error::InvalidInput(
+                        "standard lifecycle mode never converts to another class".into(),
+                    ));
+                }
+                Ok(ResolvedUpload {
+                    class: StorageClass::Standard,
+                    auto_transition: None,
+                })
+            }
+        }
     }
 
     /// Abort only a still-incomplete multipart upload. Completed, uncertain
@@ -514,14 +799,16 @@ impl Engine {
         Ok(self.report_from_snapshot(snapshot, None))
     }
 
-    async fn upload_locked(&self, key: &ObjectKey) -> Result<UploadReport> {
+    async fn upload_locked(&self, key: &ObjectKey, upload: ResolvedUpload) -> Result<UploadReport> {
         let scope = self.scope();
         let mut record = self.object(key)?;
         match record.status {
             ObjectStatus::CompleteUncertain => {
                 // The upload flow may continue the automatic transition it had
                 // already been configured to perform after verification.
-                let snapshot = self.reconcile_locked(key, true).await?;
+                let snapshot = self
+                    .reconcile_locked(key, upload.auto_transition, Some(upload.class))
+                    .await?;
                 if !matches!(
                     snapshot.status,
                     ObjectStatus::Uploading | ObjectStatus::Paused
@@ -531,7 +818,7 @@ impl Engine {
                 record = self.object(key)?;
             }
             ObjectStatus::TransitionPending | ObjectStatus::TransitionUncertain => {
-                let snapshot = self.reconcile_locked(key, false).await?;
+                let snapshot = self.reconcile_locked(key, None, None).await?;
                 return Ok(self.report_from_snapshot(snapshot, None));
             }
             ObjectStatus::Verified
@@ -559,19 +846,20 @@ impl Engine {
             .prepare_create(PrepareRequest {
                 key,
                 size: record.size(),
-                class: record.desired_class,
+                class: upload.class,
             })
             .await?;
-        self.check_capabilities(record.desired_class, &prepared.capabilities)?;
+        self.check_capabilities(upload.class, &prepared.capabilities)?;
         check_eligibility(&prepared.eligibility)?;
         match prepared.existing {
             ExistingObject::Missing => {}
             ExistingObject::Present(head) => {
                 if let Ok(true) =
-                    self.head_matches_owned_signature(&record, &head, record.desired_class)
+                    self.head_matches_owned_signature(&record, &head, upload.class, true)
                 {
-                    let (snapshot, transition) =
-                        self.mark_verified_maybe_auto(&record, &head, true).await?;
+                    let (snapshot, transition) = self
+                        .mark_verified_maybe_auto(&record, &head, upload.auto_transition)
+                        .await?;
                     return Ok(self.report_from_snapshot(snapshot, transition));
                 }
                 let message = "target object already exists and is not owned by this attempt";
@@ -611,7 +899,7 @@ impl Engine {
                     .storage
                     .initiate_multipart(InitiateRequest {
                         key,
-                        class: record.desired_class,
+                        class: upload.class,
                         metadata: &metadata,
                     })
                     .await
@@ -632,7 +920,7 @@ impl Engine {
         self.emit(Event::UploadStarted {
             key: key.clone(),
             attempt_token: attempt.token.clone(),
-            class: record.desired_class,
+            class: upload.class,
             part_size: attempt.part_size,
             part_count: attempt.part_count,
         });
@@ -655,7 +943,7 @@ impl Engine {
             return self.paused_report(&scope, key);
         }
         match self
-            .complete_locked(key, &record, &attempt, &upload_id)
+            .complete_locked(key, &record, &attempt, &upload_id, upload)
             .await
         {
             Ok(report) => Ok(report),
@@ -731,7 +1019,10 @@ impl Engine {
                 return Err(Error::Manifest(message.into()));
             }
         };
-        if !self.head_matches_owned_signature(record, &head, expected_class)? {
+        // Post-copy archive objects may legitimately have no CRC64. A locally
+        // uploaded Verified object must still prove its planned whole CRC.
+        let require_crc = record.status != ObjectStatus::Archived;
+        if !self.head_matches_owned_signature(record, &head, expected_class, require_crc)? {
             let message = "remote object no longer matches the owned verified signature";
             self.manifest
                 .mark_failed(&self.scope(), &record.key, message)?;
@@ -750,6 +1041,7 @@ impl Engine {
         record: &ObjectRecord,
         attempt: &UploadAttempt,
         upload_id: &str,
+        upload: ResolvedUpload,
     ) -> Result<UploadReport> {
         let scope = self.scope();
         if self.is_paused() {
@@ -778,9 +1070,10 @@ impl Engine {
         // answer; anything else fails closed.
         match self.storage.head_object(HeadRequest { key }).await {
             Ok(head) => {
-                if self.head_matches_owned_signature(record, &head, record.desired_class)? {
-                    let (snapshot, transition) =
-                        self.mark_verified_maybe_auto(record, &head, true).await?;
+                if self.head_matches_owned_signature(record, &head, upload.class, true)? {
+                    let (snapshot, transition) = self
+                        .mark_verified_maybe_auto(record, &head, upload.auto_transition)
+                        .await?;
                     return Ok(self.report_from_snapshot(snapshot, transition));
                 }
                 let message = "target object exists with a foreign identity before Complete";
@@ -855,10 +1148,11 @@ impl Engine {
                     });
                     return Err(Error::Ambiguous(message));
                 }
-                match self.head_matches_owned_signature(record, &head, record.desired_class) {
+                match self.head_matches_owned_signature(record, &head, upload.class, true) {
                     Ok(true) => {
-                        let (snapshot, transition) =
-                            self.mark_verified_maybe_auto(record, &head, true).await?;
+                        let (snapshot, transition) = self
+                            .mark_verified_maybe_auto(record, &head, upload.auto_transition)
+                            .await?;
                         Ok(self.report_from_snapshot(snapshot, transition))
                     }
                     Ok(false) => {
@@ -925,7 +1219,8 @@ impl Engine {
     async fn reconcile_locked(
         &self,
         key: &ObjectKey,
-        allow_auto_transition: bool,
+        auto_transition: Option<StorageClass>,
+        expected_upload_class: Option<StorageClass>,
     ) -> Result<ObjectSnapshot> {
         let scope = self.scope();
         let record = self.object(key)?;
@@ -939,13 +1234,15 @@ impl Engine {
                 })?;
                 match self.head_raw(key).await {
                     Ok(Some(head)) => {
+                        let expected_class = expected_upload_class.unwrap_or(record.desired_class);
                         if self.head_matches_owned_signature(
                             &record,
                             &head,
-                            record.desired_class,
+                            expected_class,
+                            true,
                         )? {
                             let (snapshot, _) = self
-                                .mark_verified_maybe_auto(&record, &head, allow_auto_transition)
+                                .mark_verified_maybe_auto(&record, &head, auto_transition)
                                 .await?;
                             Ok(snapshot)
                         } else {
@@ -980,10 +1277,14 @@ impl Engine {
                 match self.head_raw(key).await {
                     Ok(Some(head)) => {
                         let source_class = record.storage_class.unwrap_or(record.desired_class);
+                        // Post-copy archive objects may legitimately lack
+                        // CRC64; require it only while HEAD still reports the
+                        // pre-copy source class.
                         let source_matches = match self.head_matches_owned_signature(
                             &record,
                             &head,
                             source_class,
+                            head.class != target,
                         ) {
                             Ok(matches) => matches,
                             Err(error) => {
@@ -1000,7 +1301,7 @@ impl Engine {
                             // class: this is the only source-class/HEAD shape
                             // that proves the copy applied.
                             let crc_present = head.crc64_xz.is_some();
-                            if let Err(error) = self.verify_head_crc(&attempt, &head) {
+                            if let Err(error) = self.verify_head_crc(&attempt, &head, false) {
                                 self.manifest.mark_transition_uncertain(
                                     &scope,
                                     key,
@@ -1033,7 +1334,7 @@ impl Engine {
                             return Err(Error::Ambiguous(message.into()));
                         }
                         let target_matches = if head.class == target {
-                            match self.head_matches_owned_signature(&record, &head, target) {
+                            match self.head_matches_owned_signature(&record, &head, target, false) {
                                 Ok(matches) => matches,
                                 Err(error) => {
                                     let message = format!(
@@ -1049,7 +1350,7 @@ impl Engine {
                         };
                         if target_matches {
                             let crc_present = head.crc64_xz.is_some();
-                            if let Err(error) = self.verify_head_crc(&attempt, &head) {
+                            if let Err(error) = self.verify_head_crc(&attempt, &head, false) {
                                 self.manifest.mark_transition_uncertain(
                                     &scope,
                                     key,
@@ -1120,6 +1421,7 @@ impl Engine {
                         .unwrap_or(TransitionReason::MissingCapability),
                 ),
                 crc_after_copy: record.crc_after_copy,
+                detail: None,
             });
         }
         match record.status {
@@ -1135,7 +1437,7 @@ impl Engine {
                             return Err(Error::Manifest(message.into()));
                         }
                     };
-                    if !self.head_matches_owned_signature(&record, &head, class)?
+                    if !self.head_matches_owned_signature(&record, &head, class, false)?
                         || record.identity.as_ref() != Some(&head.identity)
                     {
                         let message =
@@ -1148,6 +1450,7 @@ impl Engine {
                         class,
                         outcome: TransitionOutcome::AlreadyArchived,
                         crc_after_copy: record.crc_after_copy,
+                        detail: None,
                     });
                 }
                 return Err(Error::Capability(
@@ -1167,19 +1470,9 @@ impl Engine {
             }
         }
 
-        let prefix = self.config.exclusive_prefix.as_deref().ok_or_else(|| {
-            Error::Capability("transitions require an externally enforced exclusive_prefix".into())
-        })?;
-        if !key
-            .as_str()
-            .strip_prefix(prefix)
-            .is_some_and(|rest| rest.starts_with('/'))
-        {
-            return Err(Error::Capability(format!(
-                "key {key} is outside the exclusive prefix {prefix}"
-            )));
-        }
-
+        // No prefix dependency: the key is app-registered and must still prove
+        // its owned signature below. The adapter enforces the immediate
+        // source-ETag condition on the copy itself.
         let prepared = self
             .storage
             .prepare_create(PrepareRequest {
@@ -1199,7 +1492,7 @@ impl Engine {
             }
         };
         let current_class = record.storage_class.unwrap_or(record.desired_class);
-        if !self.head_matches_owned_signature(&record, &head, current_class)? {
+        if !self.head_matches_owned_signature(&record, &head, current_class, true)? {
             let message = "object identity/checksum changed before transition";
             self.manifest.mark_failed(&scope, key, message)?;
             return Err(Error::Manifest(message.into()));
@@ -1228,6 +1521,7 @@ impl Engine {
                 class,
                 outcome: TransitionOutcome::AlreadyArchived,
                 crc_after_copy: Some(crc_present),
+                detail: None,
             });
         }
 
@@ -1247,6 +1541,7 @@ impl Engine {
                     class,
                     outcome: TransitionOutcome::NotEligible(reason),
                     crc_after_copy: None,
+                    detail: None,
                 });
             }
         };
@@ -1264,6 +1559,7 @@ impl Engine {
                 class,
                 outcome: TransitionOutcome::NotEligible(reason),
                 crc_after_copy: None,
+                detail: None,
             });
         }
         if !capability.classes.contains(&class) {
@@ -1280,6 +1576,7 @@ impl Engine {
                 class,
                 outcome: TransitionOutcome::NotEligible(reason),
                 crc_after_copy: None,
+                detail: None,
             });
         }
         let Some(max_bytes) = capability.max_bytes else {
@@ -1296,6 +1593,7 @@ impl Engine {
                 class,
                 outcome: TransitionOutcome::NotEligible(reason),
                 crc_after_copy: None,
+                detail: None,
             });
         };
         if record.size() > max_bytes {
@@ -1312,6 +1610,7 @@ impl Engine {
                 class,
                 outcome: TransitionOutcome::NotEligible(reason),
                 crc_after_copy: None,
+                detail: None,
             });
         }
 
@@ -1343,6 +1642,28 @@ impl Engine {
             .await;
         let result = match copied {
             Ok(result) => result,
+            Err(StorageError::Unsupported { message }) => {
+                // The adapter only reports `Unsupported` for a capability it
+                // definitively refused before applying a mutation (for example
+                // a same-key ZRS -> DeepColdArchive copy). Surface it as a
+                // skipped transition, never as archived or as a generic
+                // ambiguity that could hide the reason.
+                let reason = TransitionReason::MissingCapability;
+                self.manifest
+                    .mark_transition_not_eligible(&scope, key, class, reason)?;
+                self.emit(Event::TransitionSkipped {
+                    key: key.clone(),
+                    class,
+                    reason,
+                });
+                return Ok(TransitionReport {
+                    key: key.clone(),
+                    class,
+                    outcome: TransitionOutcome::NotEligible(reason),
+                    crc_after_copy: None,
+                    detail: Some(message),
+                });
+            }
             Err(error) => {
                 let message = format!("copy outcome is ambiguous: {error}");
                 self.manifest
@@ -1406,7 +1727,7 @@ impl Engine {
             });
             return Err(Error::Ambiguous(message));
         }
-        if !self.head_matches_owned_signature(&record, &post, class)? {
+        if !self.head_matches_owned_signature(&record, &post, class, false)? {
             let message = "post-copy HEAD does not match the owned SHA-256 signature".to_string();
             self.manifest
                 .mark_transition_uncertain(&scope, key, class, &message)?;
@@ -1421,7 +1742,7 @@ impl Engine {
             .manifest
             .attempt(&token)?
             .ok_or_else(|| Error::Manifest("verified object has no durable attempt".into()))?;
-        if let Err(error) = self.verify_head_crc(&attempt, &post) {
+        if let Err(error) = self.verify_head_crc(&attempt, &post, false) {
             self.manifest
                 .mark_transition_uncertain(&scope, key, class, &error.to_string())?;
             return Err(error);
@@ -1439,6 +1760,7 @@ impl Engine {
             class,
             outcome: TransitionOutcome::Archived,
             crc_after_copy: Some(crc_present),
+            detail: None,
         })
     }
 
@@ -1492,7 +1814,7 @@ impl Engine {
         &self,
         record: &ObjectRecord,
         head: &HeadObject,
-        allow_auto_transition: bool,
+        auto_transition: Option<StorageClass>,
     ) -> Result<(ObjectSnapshot, Option<TransitionReport>)> {
         let scope = self.scope();
         let token = record
@@ -1512,10 +1834,18 @@ impl Engine {
             sha256,
         });
         let mut transition = None;
-        if let Some(target) = self.config.auto_transition {
-            // Recovery from an explicit reconcile is HEAD-only; only an upload
-            // that already intended an automatic transition may dispatch one.
-            if allow_auto_transition
+        // Automatic transitions apply only to a newly uploaded local object
+        // that this upload flow just verified. Explicit reconcile passes None
+        // and is HEAD-only; existing Verified rows never reach this method.
+        let newly_uploaded = matches!(
+            record.status,
+            ObjectStatus::Pending
+                | ObjectStatus::Uploading
+                | ObjectStatus::Paused
+                | ObjectStatus::CompleteUncertain
+        );
+        if let Some(target) = auto_transition {
+            if newly_uploaded
                 && head.class == StorageClass::Standard
                 && target != StorageClass::Standard
             {
@@ -1668,11 +1998,17 @@ impl Engine {
 
     /// Compare a HEAD against the durable owned signature. Without both a
     /// persisted attempt token and a persisted SHA-256 this is not our object.
+    ///
+    /// `require_crc` is true for the verified create class, where the planned
+    /// whole CRC64/XZ must still be present and equal: a missing CRC is not a
+    /// pass. Post-copy archive objects may legitimately have no CRC, so their
+    /// reconciliation passes `false` and relies on SHA-256 metadata plus size.
     fn head_matches_owned_signature(
         &self,
         record: &ObjectRecord,
         head: &HeadObject,
         expected_class: StorageClass,
+        require_crc: bool,
     ) -> Result<bool> {
         let (Some(attempt_token), Some(expected_sha)) =
             (record.attempt_token.as_deref(), record.sha256.as_ref())
@@ -1690,21 +2026,59 @@ impl Engine {
             .manifest
             .attempt(attempt_token)?
             .ok_or_else(|| Error::Manifest("owned signature has no durable attempt".into()))?;
-        self.verify_head_crc(&attempt, head)?;
+        self.verify_head_crc(&attempt, head, require_crc)?;
         Ok(true)
     }
 
-    fn verify_head_crc(&self, attempt: &UploadAttempt, head: &HeadObject) -> Result<()> {
-        if let (Some(observed), Some(expected)) = (&head.crc64_xz, &attempt.whole_crc64_xz) {
-            if observed != expected {
-                return Err(Error::Integrity(format!(
-                    "remote CRC64/XZ {} does not match planned {}",
-                    observed.value(),
-                    expected.value()
-                )));
+    /// Compare the whole-object HEAD CRC against the planned CRC.
+    ///
+    /// A missing whole-object HEAD CRC is not by itself evidence that no CRC
+    /// validation happened: OSS may omit the header for a completed multipart
+    /// object even though every `UploadPart` echoed a CRC64/XZ that the engine
+    /// compared with its locally computed part checksum. When `require_present`
+    /// is true, absence is accepted only if the durable attempt still holds an
+    /// uploaded receipt with a present checksum for every planned part. That is
+    /// the "locally computed whole CRC covered by server-echoed per-part CRC +
+    /// durable complete receipt" case. Truly absent CRC evidence (a part with
+    /// no checksum, a missing receipt, or no planned whole CRC) fails closed.
+    fn verify_head_crc(
+        &self,
+        attempt: &UploadAttempt,
+        head: &HeadObject,
+        require_present: bool,
+    ) -> Result<()> {
+        let Some(expected) = attempt.whole_crc64_xz.as_ref() else {
+            if require_present {
+                return Err(Error::Integrity(
+                    "durable attempt has no planned whole-object CRC64/XZ".into(),
+                ));
+            }
+            return Ok(());
+        };
+        match &head.crc64_xz {
+            Some(observed) if observed != expected => Err(Error::Integrity(format!(
+                "remote CRC64/XZ {} does not match planned {}",
+                observed.value(),
+                expected.value()
+            ))),
+            Some(_) => Ok(()),
+            None if !require_present => Ok(()),
+            None => {
+                let parts = self.manifest.parts(&attempt.token)?;
+                let covered = !parts.is_empty()
+                    && parts
+                        .iter()
+                        .all(|part| part.uploaded() && part.crc64_xz.is_some());
+                if covered {
+                    Ok(())
+                } else {
+                    Err(Error::Integrity(format!(
+                        "remote HEAD has no CRC64/XZ and the durable part receipts do not cover every part; the planned {} cannot be proven",
+                        expected.value()
+                    )))
+                }
             }
         }
-        Ok(())
     }
 
     async fn upload_parts_locked(

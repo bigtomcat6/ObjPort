@@ -2,11 +2,10 @@
 #
 # ObjPort workspace root.
 #
-# The three first-party crates deliberately keep their own manifests and their
-# own untracked lockfiles for standalone builds; this workspace only unifies
-# dependency resolution so end-to-end `cargo` commands can run from the
-# repository root. Path dependencies (including the OSS adapter's local SDK
-# path) are unchanged.
+# The repository uses one workspace so end-to-end `cargo` commands run from the
+# root with the shared Cargo.lock. `crates/core` and `crates/oss` keep tracked
+# crate-local lockfiles for standalone checks; the app's crate-local lock is
+# ignored. The OSS adapter pins the SDK to a squash-merged git revision.
 
 [workspace]
 resolver = "2"
