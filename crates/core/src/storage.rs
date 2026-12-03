@@ -38,6 +38,11 @@ impl fmt::Display for StorageClass {
 }
 
 /// A validated object key. Keys are relative and always use `/` separators.
+///
+/// Ordinary object keys never end with `/`. A provider folder marker is a real
+/// zero-byte object whose key is a safe prefix ending in `/`; it is represented
+/// here only through [`ObjectKey::folder_marker`] so callers cannot silently
+/// treat marker keys as ordinary objects.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(transparent)]
 pub struct ObjectKey(String);
@@ -67,6 +72,31 @@ impl ObjectKey {
         Ok(Self(key))
     }
 
+    /// Build the exact key of a real provider folder marker, such as `foo/`.
+    ///
+    /// The marker must end in exactly one `/`; the prefix before it is checked
+    /// with the same rules as [`ObjectKey::new`]. This is the only constructor
+    /// that accepts a trailing slash, and it must not be used to invent a
+    /// marker that the provider listing did not return.
+    pub fn folder_marker(marker: impl Into<String>) -> Result<Self, String> {
+        let marker = marker.into();
+        let base = marker
+            .strip_suffix('/')
+            .ok_or_else(|| format!("folder marker key must end with '/': {marker:?}"))?;
+        if base.ends_with('/') {
+            return Err(format!(
+                "folder marker key must end with exactly one '/': {marker:?}"
+            ));
+        }
+        Self::new(base)?;
+        Ok(Self(marker))
+    }
+
+    /// Whether this key is the exact key of a provider folder marker.
+    pub fn is_folder_marker(&self) -> bool {
+        self.0.ends_with('/')
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -93,7 +123,11 @@ impl<'de> Deserialize<'de> for ObjectKey {
         D: serde::Deserializer<'de>,
     {
         let value = String::deserialize(deserializer)?;
-        ObjectKey::new(value).map_err(serde::de::Error::custom)
+        if value.ends_with('/') {
+            ObjectKey::folder_marker(value).map_err(serde::de::Error::custom)
+        } else {
+            ObjectKey::new(value).map_err(serde::de::Error::custom)
+        }
     }
 }
 
@@ -425,9 +459,16 @@ pub trait Storage: Send + Sync {
 
     async fn head_object(&self, request: HeadRequest<'_>) -> Result<HeadObject, StorageError>;
 
-    /// Conditional same-key transition. The adapter must apply `expected`
-    /// atomically and preserve `metadata`; any uncertainty must be raised as an
-    /// error so the engine can reconcile with HEAD.
+    /// Conditional same-key transition. The adapter must HEAD the source itself
+    /// immediately before the copy, use that HEAD's ETag as the SDK source
+    /// `If-Match`, preserve the supplied portable metadata and supported
+    /// encryption, and keep any known inherited bucket-default ACL unchanged.
+    ///
+    /// `expected` is the engine's verified snapshot; an adapter that cannot
+    /// prove it matches the fresh HEAD must refuse. Any uncertainty about
+    /// whether the copy applied must be raised as an error so the engine can
+    /// reconcile with HEAD. `StorageError::Unsupported` is reserved for a
+    /// definitive refusal before any mutation was applied.
     async fn copy_transition(
         &self,
         request: TransitionRequest<'_>,

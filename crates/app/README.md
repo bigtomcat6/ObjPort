@@ -1,181 +1,125 @@
 # objport-app
 
-The macOS desktop front end for ObjPort, built with GPUI. This crate was
-developed independently of `objport-core` and is intentionally not a member of a
-Cargo workspace yet. The integrator is expected to add it to the repository
-workspace, create the shared `Cargo.lock`, and connect the real transfer engine
-behind the app-owned bridge described below.
+The macOS desktop front end for ObjPort, built with GPUI. `crates/app` is a
+member of the repository workspace and builds against `objport-core` and the
+`objport-oss` adapter from the shared workspace lock.
 
-## Integration entry point
+## Entry points
 
-`objport_app::launch()` starts the shipping placeholder build. An integrator
-connects the real engine without touching the UI by calling:
+- `objport_app::ui::launch()` is the current application entry point; `main.rs`
+  calls it directly and the library re-exports it as `objport_app::launch()`.
+  It opens the Scheme C shell. The normal build supplies `UnavailableBridge` and
+  `NoBrowserProvider`, so saved connections and buckets render but no cloud
+  request is made and no remote success is simulated.
+- `objport_app::launch_with(bridge, credential_store, settings_path)` loads the
+  saved multi-connection profile and opens the same shell with the supplied
+  `Box<dyn TransferBridge>` and credential store. Browser access remains
+  `NoBrowserProvider`.
+- `ui::launch_with_deps(ShellDeps)` is the full injection seam for a shell with a
+  real `BrowserProvider`, browser state, locale, theme and presentation seed.
+  This is what the demo bootstrap and the eventual production provider use.
+- The `demo` feature is developer-only. With debug assertions and
+  `OBJPORT_DEMO` enabled, `ui::launch()` starts the offline demo bootstrap
+  instead of the saved profile. `DemoWorld` and `DemoBootstrap` provide synthetic
+  accounts, buckets, objects, a fake bridge/provider and temporary settings. A
+  release build rejects `--features demo`.
 
-```rust
-objport_app::launch_with(bridge, credential_store, settings_path);
-```
+## What is wired
 
-`bridge` is any `Box<dyn TransferBridge>`, `credential_store` is an
-`Arc<dyn CredentialStore>`, and `settings_path` points at the nonsecret settings
-file.
+Wired in this build:
 
-## What this build actually does
+- The Scheme C main window opens with connection tree, tabs, breadcrumb, object
+  table, inspector, transfer/log panel, command palette and dialogs. It renders
+  the saved multi-connection profile. Until a real `BrowserProvider` is supplied,
+  saved buckets show an honest "no provider" state instead of an empty success.
+- The normal launch uses `UnavailableBridge`: upload, listing, archive and other
+  remote commands return an explicit error and never fabricate progress or
+  success. `launch_with`/`launch_with_deps` exist so integration can supply the
+  real bridge and provider.
+- Non-secret connection profiles are written atomically to
+  `~/Library/Application Support/ObjPort/connections.json` at mode `0600`. The
+  legacy non-secret settings file remains at `settings.json` for the upload
+  model used by the shell. The secret is never written to either file.
+- The secret access key is stored as a macOS generic password through the
+  Security framework behind the `CredentialStore` trait. The current service is
+  `com.objport.app.oss-access-key` and the account is the access key ID. Secrets
+  use a zeroizing container and redacted `Debug` output. Keychain work is kept
+  off the GPUI foreground thread.
+- The backend modules are present and registered: multi-connection profiles
+  (`connections.rs`), object browsing state (`browser_state.rs`), the transfer
+  and browse-action queue (`jobs.rs`), the OSS provider factory (`provider.rs`),
+  the production engine bridge (`engine_bridge.rs`), localization (`i18n.rs`)
+  and the debug-only demo. Their automated tests use fake/loopback storage and
+  in-memory credentials; production provider and credential operations can touch
+  OSS or the Keychain only when the shell invokes them.
+- Manual batch archive and automatic archive remain separate choices. Automatic
+  archive is off by default and only applies to objects this application
+  uploaded and verified. Oversized objects stay in Standard under the
+  conservative same-key `CopyObject` limit. These rules are enforced by the
+  engine/bridge once a real backend is supplied.
 
-Working today, with no cloud credentials and no network:
+## Bridge contract
 
-- Opens a native macOS window with Setup, Library, Upload, Browse and Settings
-  pages.
-- Picks a local folder with the native folder picker and rescans it on demand.
-- Scans the folder on a background executor (never on the GPUI thread) for
-  regular files whose extensions match the configured allowlist. Symlinks are
-  not followed, and results are sorted deterministically.
-- Shows real local counts, byte totals and a paper request-fee estimate.
-- Validates and persists non-secret settings to
-  `~/Library/Application Support/ObjPort/settings.json` (mode `0600`, atomic
-  replace). The secret access key is never written to that file. The file also
-  records a non-secret "credential configured" flag so a restart does not need
-  an automatic Keychain read to render the settings state.
-- Stores the secret access key in the macOS Keychain through the Security
-  framework directly, behind the `CredentialStore` trait. Keychain work runs on
-  a background executor. The secret uses a zeroizing container and redacted
-  `Debug` output. Tests only use an in-memory store. No Keychain prompt was
-  triggered during development.
-- Exposes the upload, listing (with continuation), pause, resume, retry, conflict
-  and manual archive controls, status receipts, progress and item-level next
-  steps. A conflict can be skipped without overwriting anything.
-- Keeps manual one-click batch archive separate from the optional automatic
-  archive setting, which is off by default, and keeps oversized objects in
-  Standard using a conservative same-key `CopyObject` limit.
+`TransferBridge` is the app-owned command/event boundary. The current command and
+event shapes, including scope tokens, are defined in `src/bridge.rs`. The
+production implementation is `src/engine_bridge.rs`, but the current UI launch
+selects `UnavailableBridge`; supply `EngineBridge` through
+`launch_with`/`launch_with_deps` to use it. The UI treats these rules as
+invariants:
 
-Deliberately not connected in this build:
-
-- **No OSS requests.** The only production bridge is `UnavailableBridge`. It
-  answers every remote command with an explicit "not connected" error event. It
-  never emits upload progress, verification, archive success or listed objects,
-  so no success is simulated.
-- No V4 signing, multipart upload, `HEAD` reconciliation or `CopyObject`
-  transitions. Those belong to the core crate and the future OSS adapter.
-- No credential check that the key works against Alibaba Cloud.
-- No upload speed, ETA or bill. The estimate is arithmetic over recorded
-  Hangzhou request rates and says so.
-- GPUI 0.2.2 has no accessibility tree. The app provides keyboard focus, tab
-  order, visible labels, and Enter/Space activation through its components, but
-  VoiceOver semantics are a framework-level gap, not claimed here.
-
-## Bridge contract for the integrator
-
-Everything the future adapter must implement is in `src/bridge.rs`.
-
-```rust
-pub trait TransferBridge: Send + Sync + 'static {
-    fn capabilities(&self) -> BridgeCapabilities;
-    fn send(&self, command: BridgeCommand) -> Result<(), BridgeError>;
-    fn check_settings(&self, settings: &AppSettings) -> SettingsCheck;
-    fn events(&self) -> async_channel::Receiver<BridgeEvent>;
-    fn recent_events(&self) -> Vec<BridgeEvent>;
-    fn shutdown(&self);
-    fn backend_label(&self) -> &'static str;
-}
-```
-
-Commands:
-
-```rust
-pub enum BridgeCommand {
-    Connect { settings: AppSettings, credentials: AccessCredentials },
-    Disconnect,
-    UploadStart(Box<BatchRequest>),
-    Pause,
-    Resume,
-    Retry(ItemId),
-    RetryAllFailed,
-    SkipConflict(ItemId),
-    ArchiveBatch,
-    ArchiveItem(ItemId),
-    ListRefresh(ListRequest),
-    Shutdown,
-}
-```
-
-Events:
-
-```rust
-pub enum BridgeEvent {
-    ConnectionChanged { mode: ConnectionMode, detail: String },
-    BatchStarted { total: usize },
-    BatchAccepted(BatchReceipt),
-    ItemStatus(ItemStatus),
-    BatchFinished { succeeded: usize, failed: usize, skipped: usize },
-    ListingStarted,
-    ListingLoaded {
-        objects: Vec<RemoteObject>,
-        truncated: bool,
-        next_continuation_token: Option<String>,
-        append: bool,
-    },
-    Message { level: MessageLevel, text: String },
-}
-```
-
-Listing request signature:
-
-```rust
-pub struct ListRequest {
-    pub settings: AppSettings,
-    pub credentials: AccessCredentials,
-    pub continuation_token: Option<String>,
-    pub max_keys: u32,
-}
-```
-
-Rules the UI already enforces:
-
-- `BatchAccepted` is the state receipt. It must be emitted only after work has
-  been durably accepted, and it is what the UI shows as the batch receipt.
-- `ItemStatus` is the only path to `Verified`, `Archived`, `Conflict` or
-  `Failed`. The UI never fabricates those states.
+- `BatchAccepted` is a durable state receipt, not progress. It must be emitted
+  only after work has been accepted, and it is what the UI shows as the batch
+  receipt.
+- `ItemStatus` is the only path to `Verified`, `Archived`, `Conflict`, `Failed`
+  or other item phases. The UI never fabricates those states.
 - A key collision is `ItemPhase::Conflict`, never success, and nothing is
   overwritten.
 - `BatchRequest::manual_archive` is the explicit one-click batch choice;
   `BatchRequest::auto_archive` mirrors the opt-in setting. They are separate
   fields so the adapter can enforce the policy.
-- `settings.validate_for_remote` must pass and a saved secret must exist before
-  the UI sends an upload or listing command.
-- Transfer acceleration is fixed off in this build; the settings validator
-  rejects `true`. The estimate does not price it.
+- Settings must validate for remote use and a saved secret must exist before an
+  upload or listing command is sent.
+- The legacy upload model's `AppSettings` rejects transfer acceleration. The
+  multi-connection profile and provider factory support acceleration per
+  connection; enabling it is a separately billed OSS feature.
 
-The expected adapter mapping is: translate `BatchRequest` into
-`objport_core::Engine::scan` / `upload_key` / `snapshot` / `transition_key`, and
-translate `objport_core::Event` into `BridgeEvent`. `ItemId` maps to
-`objport_core::ObjectKey`. A conflict is the engine's `x-oss-forbid-overwrite`
-409 path.
+## Module map
+
+| Path | Purpose |
+|---|---|
+| `bridge.rs` | App-owned `TransferBridge` contract and test/placeholder bridges. |
+| `engine_bridge.rs` | Production bridge over the core engine and OSS adapter. |
+| `settings.rs` / `credentials.rs` | Legacy upload-model settings and Keychain boundary. |
+| `connections.rs` | Multi-connection, non-secret profile and secret lifecycle. |
+| `provider.rs` | OSS discovery/browse factory and signed connection probe. |
+| `browser_state.rs` | Provider-neutral browser state, tabs, rows and HEAD policy. |
+| `jobs.rs` | Upload/download/delete/restore/class-change queue and plans. |
+| `i18n.rs` + `locales/` | English/Simplified-Chinese UI strings and component locale. |
+| `demo/` | Debug-only offline fixture; no real settings, Keychain or network. |
+| `ui/` | GPUI Scheme C presentation: `shell.rs`, `chrome.rs`, `objects.rs`, `inspector.rs`, `panel.rs`, `palette.rs`, `overlays.rs`, `session.rs` and `dialogs/`. |
 
 ## Verification
 
-Run from this directory (it has its own `Cargo.lock` and does not require the
-repository workspace):
+Run from the repository root so the shared workspace lock is used:
 
 ```sh
-cargo check --all-targets
-cargo test
+cargo check -p objport-app --all-targets
+cargo test -p objport-app
+cargo clippy -p objport-app --all-targets
 ```
 
-The test suite is GPUI-free and covers: settings normalization, validation and
-nonsecret persistence; memory credential round-trip, overwrite, delete and
-debug redaction; scan determinism, extension filtering, symlink refusal and
-progress; multipart request counting against the reference examples; archive
-gating (verified, oversized, opt-in automatic versus manual); the bridge state
-receipt; conflict handling; and the `UnavailableBridge` guarantee that remote
-commands never produce success events.
+The test suite is GPUI-free for the model, bridge, provider, browser, jobs,
+connections, settings, credentials and localization modules. Tests use fake or
+in-memory stores and loopback fakes; they do not use real credentials, the real
+Keychain, a real settings file, or a live OSS endpoint. No GUI launch or live
+cloud validation is claimed here.
+
+The app cannot be considered release-ready until the full workspace builds and
+a real `BrowserProvider`/`TransferBridge` is supplied through the shell seam. The
+paper estimate remains an arithmetic comparison, not a bill. GPUI 0.2.2 has no
+accessibility tree; keyboard focus and visible labels are provided, but
+VoiceOver semantics are a framework-level gap.
 
 ## License
 
 The crate is licensed under Apache-2.0. See the repository `LICENSE`.
-
-## Platform note
-
-`gpui = "=0.2.2"` on macOS compiles Metal shaders at build time by default. If
-the host has no Metal toolchain (`xcrun metal` fails with "missing Metal
-Toolchain"), this crate enables GPUI's `runtime_shaders` feature so compilation
-succeeds and shaders are compiled when the app runs. No GUI launch was performed
-during development; validation is compile-only plus the headless tests.

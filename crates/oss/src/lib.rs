@@ -2,8 +2,13 @@
 //! Alibaba Cloud OSS adapter for ObjPort.
 //!
 //! [`OssStorage`] implements [`objport_core::Storage`] with `oss-native-sdk`.
-//! It intentionally exposes only the multipart upload path used by ObjPort:
-//! create-only uploads go to `Standard` first, and archive transitions use a
+//! [`browser::OssBrowseStorage`] implements the read/browse contract and also
+//! delegates [`objport_core::Storage`] to the upload adapter; it covers object
+//! listing, ranged reads, detailed HEAD, folder markers, delete, restore and
+//! multipart fragments. [`browser::OssDiscovery`] covers account-level
+//! `ListBuckets` without assuming an owner UID.
+//!
+//! Create-only uploads go to `Standard` first, and archive transitions use a
 //! guarded same-key `CopyObject`.
 //!
 //! Safety rules encoded here:
@@ -29,11 +34,13 @@
 //!   its own. Credentials are held only by the SDK client and are never stored,
 //!   formatted, or logged here.
 
+pub mod browser;
 mod config;
 mod error;
 mod mapping;
 mod storage;
 
+pub use browser::{OssBrowseCapabilities, OssBrowseStorage, OssDiscovery, OSS_BROWSE_CAPABILITIES};
 pub use config::{
     OssConfig, OssConfigError, ACCELERATED_ENDPOINT, COPY_TRANSITION_MAX_BYTES, PROVIDER,
 };

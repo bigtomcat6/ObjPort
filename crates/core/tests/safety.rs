@@ -126,7 +126,14 @@ async fn head_without_sha_never_marks_the_upload_verified() {
 }
 
 #[tokio::test]
-async fn whole_crc_absence_after_upload_relies_on_portable_sha_evidence() {
+async fn whole_head_crc_absence_is_covered_by_verified_part_receipts() {
+    // This is not a "portable SHA alone" success path. Every UploadPart still
+    // returned a CRC64/XZ; the engine compared each one with the locally
+    // computed part CRC and stored the durable receipts. Only the post-complete
+    // whole-object HEAD omitted its CRC header. Truly absent CRC evidence (for
+    // example a part returned without checksum) fails in
+    // `missing_part_checksum_is_not_success`; a present-but-wrong whole CRC
+    // fails in `post_complete_crc_mismatch_preserves_uncertainty_and_ownership`.
     let bytes = pattern(2048);
     let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
         config.retry_base_delay = Duration::from_millis(1);

@@ -21,6 +21,12 @@ storage provider on its own.
   relative object keys with source fingerprints. Rescanning refreshes a
   fingerprint only while the row is still `pending`, never after upload work
   starts.
+- `Engine::scan_selected(prefix, files)` registers the exact files a user
+  selected in the native picker, without the configured extension allowlist.
+  Extensionless files and dotfiles are accepted; only the listed files are
+  read, so a single-file selection never registers siblings. Each source must
+  be an absolute regular file (symlinks are refused) and keeps its confirmed
+  destination key; duplicate keys fail closed.
 - `Engine::upload_key`, `reconcile`, `transition_key`, `abort_key`,
   `restart_key`, `snapshot_key`, `snapshot`, `head`, `pause_uploads`,
   `resume_uploads`.

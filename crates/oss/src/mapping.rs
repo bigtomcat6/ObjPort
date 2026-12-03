@@ -3,9 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use objport_core::{
-    Checksum, ChecksumAlgorithm, ObjectIdentity, ObjectKey, PortableMetadata, StorageClass,
-};
+use objport_core::{Checksum, ChecksumAlgorithm, ObjectIdentity, PortableMetadata, StorageClass};
 use oss_native_sdk::{
     ETag, HeadObjectResponse, ServerSideEncryption, StorageClass as OssStorageClass,
 };
@@ -20,30 +18,6 @@ pub(crate) const ATTEMPT_TOKEN_METADATA: &str = "attempt-token";
 /// form used by `objport_core::Checksum`.
 pub(crate) fn crc64_checksum(value: u64) -> Checksum {
     Checksum::new(ChecksumAlgorithm::Crc64Xz, format!("{value:016x}"))
-}
-
-/// Normalize an externally enforced exclusive prefix.
-///
-/// This mirrors the engine's normalization: leading/trailing slashes are
-/// removed and the remaining value must be a valid relative object key.
-pub(crate) fn normalize_prefix(raw: Option<&str>) -> Result<Option<String>, String> {
-    let Some(raw) = raw else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim().trim_end_matches('/');
-    let relative = trimmed.trim_start_matches('/');
-    if relative.is_empty() {
-        return Ok(None);
-    }
-    ObjectKey::new(relative).map_err(|error| format!("invalid exclusive prefix: {error}"))?;
-    Ok(Some(relative.to_owned()))
-}
-
-/// Whether `key` lies under `prefix` using the engine's boundary rule.
-pub(crate) fn key_under_prefix(prefix: &str, key: &ObjectKey) -> bool {
-    key.as_str()
-        .strip_prefix(prefix)
-        .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Validate and build the portable metadata headers used by Initiate and Copy.
@@ -319,24 +293,5 @@ mod tests {
             Some(&aes),
             Some(&ServerSideEncryption::Sm4)
         ));
-    }
-
-    #[test]
-    fn prefix_requires_a_slash_boundary() {
-        let prefix = normalize_prefix(Some("/library/")).unwrap().unwrap();
-        assert!(key_under_prefix(
-            &prefix,
-            &ObjectKey::new("library/raw/a.NEF").unwrap()
-        ));
-        assert!(!key_under_prefix(
-            &prefix,
-            &ObjectKey::new("library-other/a.NEF").unwrap()
-        ));
-        assert!(!key_under_prefix(
-            &prefix,
-            &ObjectKey::new("outside/a.NEF").unwrap()
-        ));
-        assert!(normalize_prefix(Some("   ")).unwrap().is_none());
-        assert!(normalize_prefix(Some("library/../escape")).is_err());
     }
 }

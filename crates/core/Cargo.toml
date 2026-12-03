@@ -25,6 +25,10 @@ tokio = { version = "1", features = ["fs", "io-util", "rt", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
 
+[target.'cfg(unix)'.dependencies]
+# Directory-handle anchoring (`openat`/`linkat`) for the download workflow.
+libc = "0.2"
+
 [dev-dependencies]
 filetime = "0.2"
 serde_json = "1"

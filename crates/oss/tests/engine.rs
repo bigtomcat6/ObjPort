@@ -560,7 +560,7 @@ async fn engine_uploads_standard_then_copies_to_cold_archive_with_adapter_guards
 }
 
 #[tokio::test]
-async fn engine_transition_refuses_when_adapter_has_no_exclusive_prefix() {
+async fn engine_transition_without_an_exclusive_prefix_uses_the_guarded_copy() {
     let server = mock().await;
     let source = tempfile::tempdir().unwrap();
     write_source(source.path(), &[1, 2, 3, 4]);
@@ -578,7 +578,6 @@ async fn engine_transition_refuses_when_adapter_has_no_exclusive_prefix() {
         EngineConfig {
             part_size: 128 * 1024,
             max_buffer_bytes: 4 * 1024 * 1024,
-            exclusive_prefix: Some("library".into()),
             ..EngineConfig::default()
         },
     )
@@ -596,18 +595,8 @@ async fn engine_transition_refuses_when_adapter_has_no_exclusive_prefix() {
         .transition_key(&key, StorageClass::Archive)
         .await
         .unwrap();
-    assert_eq!(
-        report.outcome,
-        objport_core::TransitionOutcome::NotEligible(
-            objport_core::TransitionReason::MissingCapability
-        )
-    );
-    // Upload stays verified in Standard; nothing was copied or deleted.
-    assert_eq!(server.object().unwrap().class, "Standard");
+    assert_eq!(report.outcome, objport_core::TransitionOutcome::Archived);
+    assert_eq!(server.object().unwrap().class, "Archive");
     let snapshot = engine.snapshot_key(&key).unwrap().unwrap();
-    assert_eq!(snapshot.status, ObjectStatus::TransitionNotEligible);
-    assert!(server
-        .requests()
-        .iter()
-        .all(|request| request.method() != "PUT" || request.header("x-oss-copy-source").is_none()));
+    assert_eq!(snapshot.status, ObjectStatus::Archived);
 }

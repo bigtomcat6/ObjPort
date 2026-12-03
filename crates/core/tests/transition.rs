@@ -99,7 +99,7 @@ async fn copy_metadata_or_identity_drift_blocks_transition() {
 }
 
 #[tokio::test]
-async fn transition_requires_configured_exclusive_prefix() {
+async fn transition_does_not_require_a_configured_exclusive_prefix() {
     let bytes = pattern(1024);
     let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
         config.exclusive_prefix = None;
@@ -107,13 +107,13 @@ async fn transition_requires_configured_exclusive_prefix() {
     });
     let keys = harness.scan(&["nef"], "library/raw");
     harness.engine.upload_key(&keys[0]).await.unwrap();
-    let error = harness
+    let report = harness
         .engine
         .transition_key(&keys[0], StorageClass::Archive)
         .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Capability);
-    assert_eq!(harness.fake.counts().copy, 0);
+        .unwrap();
+    assert_eq!(report.outcome, TransitionOutcome::Archived);
+    assert_eq!(harness.fake.counts().copy, 1);
 }
 
 #[tokio::test]
