@@ -95,6 +95,18 @@ cargo run --locked -p objport-app
 The app targets macOS and requires Rust 1.89 or newer. The command starts the
 GUI; no manual GUI run was part of the validation above.
 
+To build a signed `ObjPort.app` and install it into `/Applications`:
+
+```sh
+scripts/macos-bundle.sh --sign "Developer ID Application: <name> (<team>)" --install
+```
+
+Without `--sign` (or `OBJPORT_SIGN_IDENTITY`) the app is signed ad hoc, so the
+Keychain asks again for access after every rebuild. The bundle is built for the
+current Mac's architecture and is not notarized, which suits the Mac that built
+it but not sharing. `scripts/macos-icon.sh` regenerates the icon from
+`crates/app/assets/macos/AppIcon.svg`.
+
 The workspace pins the audited `oss-native-sdk` v0.1.0 SDK to the
 squash-merged main revision `da79e2bf693603c0e1f931143cbdb1be0aa68621` in its
 GitHub repository, as declared by `crates/oss/Cargo.toml`. Cargo fetches that
