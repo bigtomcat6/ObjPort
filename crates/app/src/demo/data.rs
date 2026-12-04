@@ -648,6 +648,53 @@ pub(crate) fn fixture_connections(request: &DemoRequest) -> ConnectionsProfile {
     }
 }
 
+/// A demo restore expiry that is always ahead of the local clock.
+///
+/// `build_catalog` runs once per scene, so every request in that scene sees the
+/// same instant. Computing it from the current time keeps the ready fixture
+/// actionable indefinitely; a hard-coded date would eventually parse as past
+/// and the inspector would offer Restore instead of Download.
+fn demo_restore_expiry(days: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default();
+    format_utc_iso(now + days * 86_400)
+}
+
+/// Format Unix seconds as the ISO-8601 UTC form the provider fixtures use
+/// (`2030-01-01T12:00:00Z`). Kept local so the demo has no UI dependency.
+fn format_utc_iso(seconds: i64) -> String {
+    let day = seconds.div_euclid(86_400);
+    let time = seconds.rem_euclid(86_400);
+    let (year, month, date) = civil_from_days(day);
+    format!(
+        "{year:04}-{month:02}-{date:02}T{:02}:{:02}:{:02}Z",
+        time / 3_600,
+        (time % 3_600) / 60,
+        time % 60
+    )
+}
+
+/// Proleptic Gregorian calendar date for a count of days since 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
+    let day_of_era = days - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_prime = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    let month = if month_prime < 10 {
+        month_prime + 3
+    } else {
+        month_prime - 9
+    };
+    (if month <= 2 { year + 1 } else { year }, month, day)
+}
+
 /// Build the full synthetic world for one request. The folder and object names
 /// are resolved to ASCII keys for `En` and Chinese keys for `Zh`, so a locale
 /// switch changes the browser tree itself rather than only the chrome.
@@ -727,7 +774,7 @@ pub(crate) fn build_catalog(request: &DemoRequest) -> DemoCatalog {
             size_bytes: 51_589_529,
             class: StorageClass::DeepColdArchive,
             restore: Some(RestoreState::Ready {
-                expiry: "2026-12-09T18:00:00Z".to_owned(),
+                expiry: demo_restore_expiry(6),
             }),
             last_modified: "2026-11-03 21:15".to_owned(),
             etag: "demo-etag-01023".to_owned(),
@@ -1068,7 +1115,9 @@ pub(crate) fn build_catalog(request: &DemoRequest) -> DemoCatalog {
     let selected_key = if empty {
         None
     } else {
-        Some(format!("{tokyo_prefix}DSC01022.ARW"))
+        // The inspector opens on the restored (ready) row so the screenshot
+        // shows all three archive states plus the live restore countdown.
+        Some(format!("{tokyo_prefix}DSC01023.ARW"))
     };
 
     let transfers = if empty {

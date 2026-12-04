@@ -94,6 +94,8 @@ pub enum ConnectionProbeResult {
     RestrictedListAccess {
         request_id: Option<String>,
         ec: Option<String>,
+        service_code: Option<String>,
+        host_id: Option<String>,
     },
     Unusable(ConnectionProbeFailure),
 }
@@ -103,7 +105,10 @@ pub struct ConnectionProbeFailure {
     pub kind: ConnectionProbeFailureKind,
     pub request_id: Option<String>,
     pub ec: Option<String>,
-    pub detail: Option<String>,
+    pub service_code: Option<String>,
+    pub host_id: Option<String>,
+    /// Structured wrong-region data; rendered from locale strings.
+    pub region: Option<objport_core::browser::RegionMismatchDetails>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,7 +140,9 @@ impl ConnectionTester for UnavailableConnectionTester {
             kind: ConnectionProbeFailureKind::Unavailable,
             request_id: None,
             ec: None,
-            detail: None,
+            service_code: None,
+            host_id: None,
+            region: None,
         }));
         receiver
     }
@@ -457,20 +464,32 @@ impl ConnectionDialog {
                     Ok(ConnectionProbeResult::Usable { buckets, truncated }) => {
                         ProbeState::ProbeUsable { buckets, truncated }
                     }
-                    Ok(ConnectionProbeResult::RestrictedListAccess { request_id, ec }) => {
-                        ProbeState::ProbeRestricted { request_id, ec }
-                    }
+                    Ok(ConnectionProbeResult::RestrictedListAccess {
+                        request_id,
+                        ec,
+                        service_code,
+                        host_id,
+                    }) => ProbeState::ProbeRestricted {
+                        request_id,
+                        ec,
+                        service_code,
+                        host_id,
+                    },
                     Ok(ConnectionProbeResult::Unusable(failure)) => ProbeState::ProbeFailed {
                         kind: probe_failure_kind(failure.kind),
                         request_id: failure.request_id,
                         ec: failure.ec,
-                        detail: failure.detail,
+                        service_code: failure.service_code,
+                        host_id: failure.host_id,
+                        region: failure.region,
                     },
                     Err(_) => ProbeState::ProbeFailed {
                         kind: ProbeFailureKind::Unavailable,
                         request_id: None,
                         ec: None,
-                        detail: None,
+                        service_code: None,
+                        host_id: None,
+                        region: None,
                     },
                 };
                 cx.notify();
@@ -851,7 +870,12 @@ impl Render for ConnectionDialog {
                     colors,
                 )
             }
-            ProbeState::ProbeRestricted { request_id, ec } => {
+            ProbeState::ProbeRestricted {
+                request_id,
+                ec,
+                service_code,
+                host_id,
+            } => {
                 let mut text = tr(locale, "connection.testRestricted").to_owned();
                 if let Some(id) = request_id {
                     text.push(' ');
@@ -867,18 +891,48 @@ impl Render for ConnectionDialog {
                         &[("ec", ec.clone())],
                     ));
                 }
+                if let Some(code) = service_code {
+                    text.push(' ');
+                    text.push_str(&crate::ui::dialogs::state::fill(
+                        tr(locale, "connection.code"),
+                        &[("code", code.clone())],
+                    ));
+                }
+                if let Some(host_id) = host_id {
+                    text.push(' ');
+                    text.push_str(&crate::ui::dialogs::state::fill(
+                        tr(locale, "connection.hostId"),
+                        &[("id", host_id.clone())],
+                    ));
+                }
                 warning(text, colors)
             }
             ProbeState::ProbeFailed {
                 kind,
                 request_id,
                 ec,
-                detail,
+                service_code,
+                host_id,
+                region,
             } => {
+                // Compose the visible message from locale strings only. The
+                // originating typed failure selects the key, and structured
+                // region data is rendered from a localized template; no raw
+                // adapter `.to_string()`/detail text is shown.
                 let mut text = tr(locale, kind.key()).to_owned();
-                if let Some(detail) = detail {
+                if let Some(region) = region {
                     text.push(' ');
-                    text.push_str(detail);
+                    text.push_str(&crate::ui::dialogs::state::fill(
+                        if region.endpoint.is_some() {
+                            tr(locale, "connection.failure.regionEndpoint")
+                        } else {
+                            tr(locale, "connection.failure.regionExpected")
+                        },
+                        &[
+                            ("expected", region.expected.clone()),
+                            ("endpoint", region.endpoint.clone().unwrap_or_default()),
+                        ],
+                    ));
                 }
                 if let Some(id) = request_id {
                     text.push(' ');
@@ -892,6 +946,20 @@ impl Render for ConnectionDialog {
                     text.push_str(&crate::ui::dialogs::state::fill(
                         tr(locale, "connection.ec"),
                         &[("ec", ec.clone())],
+                    ));
+                }
+                if let Some(code) = service_code {
+                    text.push(' ');
+                    text.push_str(&crate::ui::dialogs::state::fill(
+                        tr(locale, "connection.code"),
+                        &[("code", code.clone())],
+                    ));
+                }
+                if let Some(host_id) = host_id {
+                    text.push(' ');
+                    text.push_str(&crate::ui::dialogs::state::fill(
+                        tr(locale, "connection.hostId"),
+                        &[("id", host_id.clone())],
                     ));
                 }
                 error_banner(text, colors)

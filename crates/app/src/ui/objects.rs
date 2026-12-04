@@ -22,6 +22,9 @@ use crate::ui::widgets::{action_button, dash, pill, truncating};
 use crate::{tr, Locale};
 use objport_core::browser::RestoreState as CoreRestore;
 
+use super::inspector::{effective_restore_state, expiry_parts, local_utc_offset};
+use super::strings::restore_label;
+
 struct ObjectViewport {
     shell: gpui::WeakEntity<ObjPortApp>,
     tab: Option<crate::browser_state::TabId>,
@@ -255,12 +258,9 @@ impl ObjPortApp {
                             false,
                         ))
                     })
-                    .when(tab_error.is_some(), |this| {
-                        this.child(self.render_center_error(
-                            tab_error.clone().unwrap_or_default(),
-                            colors,
-                            cx,
-                        ))
+                    .when_some(tab_error.clone(), |this, failure| {
+                        let text = crate::ui::chrome::listing_failure_text(locale, &failure);
+                        this.child(self.render_center_error(text, colors, cx))
                     })
                     .when(
                         tab_error.is_none() && active_folder.is_some() && loading && count == 0,
@@ -379,7 +379,7 @@ impl ObjPortApp {
                     .child(tr(locale, "objects.size")),
             )
             .child(
-                object_column(OBJECT_CLASS_COLUMN)
+                object_class_column()
                     .truncate()
                     .child(tr(locale, "objects.class")),
             )
@@ -855,6 +855,10 @@ fn object_column(width: f32) -> Div {
     div().w(px(width)).min_w_0().flex_shrink().overflow_hidden()
 }
 
+fn object_class_column() -> Div {
+    object_column(OBJECT_CLASS_COLUMN).flex_shrink_0()
+}
+
 fn empty_folder_text(locale: Locale, filter: &str) -> (&'static str, Option<&'static str>) {
     if filter.is_empty() {
         (tr(locale, "objects.empty"), None)
@@ -902,7 +906,7 @@ fn render_object_row(
         .unwrap_or_else(|| "—".to_owned());
     let modified = row.last_modified.clone().unwrap_or_else(|| "—".to_owned());
     let class = row.storage_class;
-    let restore = row.restore.clone();
+    let restore = row.restore.as_ref();
     let click_weak = weak.clone();
     let menu_weak = weak.clone();
     let row_for_menu = row.clone();
@@ -978,7 +982,7 @@ fn render_object_row(
                 .child(size),
         )
         .child(
-            object_column(OBJECT_CLASS_COLUMN)
+            object_class_column()
                 .flex()
                 .flex_col()
                 .gap(px(1.0))
@@ -987,12 +991,8 @@ fn render_object_row(
                     this.child(class_pill(class, locale, colors))
                 })
                 .when(class.is_none(), |this| this.child(dash(colors)))
-                .when(file, |this| {
-                    if let Some(restore) = restore.clone() {
-                        this.child(restore_note(restore, locale, colors))
-                    } else {
-                        this
-                    }
+                .when_some(restore.filter(|_| file), |this, restore| {
+                    this.child(restore_note(restore, locale, colors))
                 }),
         )
         .child(
@@ -1030,65 +1030,51 @@ fn class_pill(
     }
 }
 
-fn restore_note(restore: CoreRestore, locale: Locale, colors: ShellColors) -> impl IntoElement {
-    let effective = match &restore {
-        CoreRestore::Pending => InspectorRestoreState::InProgress,
-        CoreRestore::Ready { expiry } => InspectorRestoreState::Restored {
-            expiry: expiry.clone(),
-        },
-        CoreRestore::Unrestored => InspectorRestoreState::Unrestored,
-    };
-    let effective =
-        super::inspector::effective_restore_state(effective, crate::ui::strings::unix_now());
-    let (text, tooltip, color) = match effective {
-        InspectorRestoreState::InProgress => (
-            tr(locale, "restore.inProgress").to_owned(),
-            None,
-            colors.warn,
-        ),
-        InspectorRestoreState::Restored { expiry } => {
-            let restored = tr(locale, "restore.restored");
-            if let Some((date, remaining)) = super::inspector::restore_expiry_parts(&expiry, locale)
+fn row_restore_text(
+    restore: &CoreRestore,
+    locale: Locale,
+    now: i64,
+    offset_at: impl FnOnce(i64) -> Option<i64>,
+) -> (InspectorRestoreState, String, Option<String>) {
+    let effective = effective_row_restore(Some(restore), now);
+    let label = restore_label(locale, &effective);
+    let (text, tooltip) = match restore {
+        CoreRestore::Ready { expiry } => match expiry_parts(expiry, locale, now, offset_at) {
+            Some((date, remaining))
+                if matches!(effective, InspectorRestoreState::Restored { .. }) =>
             {
-                let short_date = date.get(5..).unwrap_or(&date);
                 (
-                    format!("{short_date} · {remaining}"),
-                    Some(format!("{restored} · {date} · {remaining}")),
-                    colors.ok,
+                    format!("{label} · {remaining}"),
+                    Some(format!("{label} · {date} · {remaining}")),
                 )
-            } else {
-                (restored.to_owned(), Some(expiry), colors.ok)
             }
-        }
-        // The provider last reported a temporary copy, but its parsed expiry
-        // has passed: this is the same effective state as "not restored", so
-        // no active Restored badge. Keep the lapsed expiry in the tooltip.
-        InspectorRestoreState::Unrestored => {
-            let expired = match &restore {
-                CoreRestore::Ready { expiry } => Some(
-                    super::inspector::restore_expiry_parts(expiry, locale)
-                        .map(|(date, remaining)| format!("{date} · {remaining}"))
-                        .unwrap_or_else(|| expiry.clone()),
-                ),
-                _ => None,
-            };
-            (
-                tr(locale, "restore.unrestored").to_owned(),
-                expired,
-                colors.muted,
-            )
-        }
-        InspectorRestoreState::Standard => (
-            tr(locale, "restore.standard").to_owned(),
-            None,
-            colors.muted,
-        ),
+            // Retain the lapsed expiry without an active Restored label.
+            Some((date, remaining)) => (label.to_owned(), Some(format!("{date} · {remaining}"))),
+            None => (label.to_owned(), Some(expiry.clone())),
+        },
+        _ => (label.to_owned(), None),
     };
-    truncating(text)
+    (effective, text, tooltip)
+}
+
+fn restore_note(restore: &CoreRestore, locale: Locale, colors: ShellColors) -> impl IntoElement {
+    let (state, text, tooltip) = row_restore_text(
+        restore,
+        locale,
+        crate::ui::strings::unix_now(),
+        local_utc_offset,
+    );
+    let color = match state {
+        InspectorRestoreState::InProgress => colors.warn,
+        InspectorRestoreState::Restored { .. } => colors.ok,
+        _ => colors.muted,
+    };
+    div()
         .id("restore-expiry")
-        .max_w_full()
+        .whitespace_nowrap()
         .text_size(px(10.0))
         .text_color(color)
+        .child(text)
         .when_some(tooltip, |this, tooltip| {
             this.tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
         })
@@ -1255,7 +1241,7 @@ fn selection_has_restorable_row(rows: &[ObjectRow], now: i64) -> bool {
                 || (row.storage_class.is_some_and(is_archive_class)
                     && !matches!(
                         effective_row_restore(row.restore.as_ref(), now),
-                        Some(InspectorRestoreState::Restored { .. })
+                        InspectorRestoreState::Restored { .. }
                     )))
     })
 }
@@ -1274,7 +1260,7 @@ fn is_archive_class(class: objport_core::StorageClass) -> bool {
 /// effectively `Unrestored`, so the row/gate offers Restore again. An unknown
 /// or malformed expiry stays `Restored` because it cannot prove the copy is
 /// gone.
-fn effective_row_restore(restore: Option<&CoreRestore>, now: i64) -> Option<InspectorRestoreState> {
+fn effective_row_restore(restore: Option<&CoreRestore>, now: i64) -> InspectorRestoreState {
     let reported = match restore {
         Some(CoreRestore::Pending) => InspectorRestoreState::InProgress,
         Some(CoreRestore::Ready { expiry }) => InspectorRestoreState::Restored {
@@ -1282,7 +1268,7 @@ fn effective_row_restore(restore: Option<&CoreRestore>, now: i64) -> Option<Insp
         },
         Some(CoreRestore::Unrestored) | None => InspectorRestoreState::Unrestored,
     };
-    Some(super::inspector::effective_restore_state(reported, now))
+    effective_restore_state(reported, now)
 }
 
 impl ObjPortApp {
@@ -1334,6 +1320,57 @@ mod tests {
     }
 
     #[test]
+    fn object_row_restore_text_shows_all_three_states_in_both_locales() {
+        let expiry = CoreRestore::Ready {
+            expiry: "Wed, 09 Dec 2026 18:00:00 GMT".into(),
+        };
+        let now = 1_796_839_200 - 86_401;
+        for (locale, unrestored, restoring, restored, hover) in [
+            (
+                Locale::En,
+                "Not restored",
+                "Restoring",
+                "Restored · 2 days left",
+                "Restored · 2026-12-10 02:00 · 2 days left",
+            ),
+            (
+                Locale::Zh,
+                "未解冻",
+                "解冻中",
+                "已解冻 · 剩余 2 天",
+                "已解冻 · 2026-12-10 02:00 · 剩余 2 天",
+            ),
+        ] {
+            for (state, label, tooltip) in [
+                (&CoreRestore::Unrestored, unrestored, None),
+                (&CoreRestore::Pending, restoring, None),
+                (&expiry, restored, Some(hover)),
+            ] {
+                let (_, text, hover) = row_restore_text(state, locale, now, |_| Some(8 * 3600));
+                assert_eq!(text, label);
+                assert_eq!(hover.as_deref(), tooltip);
+            }
+        }
+    }
+
+    #[test]
+    fn object_row_restore_text_keeps_expired_and_unparseable_expiry_distinct() {
+        let now = 1_796_839_200;
+        let expired = CoreRestore::Ready {
+            expiry: "2026-12-09T18:00:00Z".into(),
+        };
+        let unknown = CoreRestore::Ready {
+            expiry: "not a date".into(),
+        };
+        let (_, text, hover) = row_restore_text(&expired, Locale::En, now, |_| Some(8 * 3600));
+        assert_eq!(text, "Not restored");
+        assert_eq!(hover.as_deref(), Some("2026-12-10 02:00 · Expired"));
+        let (_, text, hover) = row_restore_text(&unknown, Locale::En, now, |_| Some(8 * 3600));
+        assert_eq!(text, "Restored");
+        assert_eq!(hover.as_deref(), Some("not a date"));
+    }
+
+    #[test]
     fn expired_cached_restore_rows_are_effectively_unrestored() {
         let now = 1_797_000_000; // About 2026-12-11 UTC.
         let expired = CoreRestore::Ready {
@@ -1341,7 +1378,7 @@ mod tests {
         };
         assert_eq!(
             effective_row_restore(Some(&expired), now),
-            Some(InspectorRestoreState::Unrestored),
+            InspectorRestoreState::Unrestored,
             "a known past expiry re-enables Restore instead of blocking it"
         );
         let active = CoreRestore::Ready {
@@ -1349,7 +1386,7 @@ mod tests {
         };
         assert!(matches!(
             effective_row_restore(Some(&active), now),
-            Some(InspectorRestoreState::Restored { .. })
+            InspectorRestoreState::Restored { .. }
         ));
         let unknown = CoreRestore::Ready {
             expiry: "provider did not send an HTTP-date".into(),
@@ -1357,17 +1394,17 @@ mod tests {
         assert!(
             matches!(
                 effective_row_restore(Some(&unknown), now),
-                Some(InspectorRestoreState::Restored { .. })
+                InspectorRestoreState::Restored { .. }
             ),
             "unknown or malformed expiry keeps the provider state"
         );
         assert_eq!(
             effective_row_restore(Some(&CoreRestore::Pending), now),
-            Some(InspectorRestoreState::InProgress)
+            InspectorRestoreState::InProgress
         );
         assert_eq!(
             effective_row_restore(None, now),
-            Some(InspectorRestoreState::Unrestored)
+            InspectorRestoreState::Unrestored
         );
     }
 

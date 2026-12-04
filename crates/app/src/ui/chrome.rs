@@ -9,7 +9,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex, StyledExt};
 
 use crate::browser_state::{
-    ConnectionId, Crumb, DiscoveryStatus, TreeNodeId, TreeRow, TreeRowKind,
+    ConnectionId, Crumb, DiscoveryFailure, DiscoveryStatus, TreeNodeId, TreeRow, TreeRowError,
+    TreeRowKind,
 };
 use crate::ui::shell::ObjPortApp;
 use crate::ui::strings::bytes;
@@ -19,6 +20,7 @@ use crate::ui::theme::{
 };
 use crate::ui::widgets::{icon_button, toolbar_button, truncating};
 use crate::{tr, Locale};
+use objport_core::browser::BrowseErrorKind;
 
 impl ObjPortApp {
     pub(crate) fn render_header(&mut self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -448,9 +450,10 @@ impl ObjPortApp {
         } else {
             colors.text
         };
-        let sub = self.tree_sub(&row);
+        let sub_hint = self.tree_sub(&row).filter(|value| !value.is_empty());
         let loading = row.loading;
         let error = row.error.clone();
+        let error_text = error.as_ref().map(|error| tree_error_text(locale, error));
         let sub_color = if selected {
             colors.selection_text
         } else {
@@ -567,13 +570,19 @@ impl ObjPortApp {
             .child(truncating(row.label.clone()).flex_1())
             .tooltip({
                 let name = row.label.clone();
-                let error = error.clone();
+                let sub_hint = sub_hint.clone();
+                let error_text = error_text.clone();
                 move |window, cx| {
-                    let text = match &error {
-                        Some(error) => format!("{name}\n{error}"),
-                        None => name.clone(),
-                    };
-                    Tooltip::new(text).max_w(px(420.0)).build(window, cx)
+                    let mut lines = vec![name.clone()];
+                    if let Some(sub) = &sub_hint {
+                        lines.push(sub.clone());
+                    }
+                    if let Some(error) = &error_text {
+                        lines.push(error.clone());
+                    }
+                    Tooltip::new(lines.join("\n"))
+                        .max_w(px(420.0))
+                        .build(window, cx)
                 }
             })
             .when(loading, |this| {
@@ -585,10 +594,14 @@ impl ObjPortApp {
                         .text_color(colors.muted),
                 )
             })
-            .when_some(sub.filter(|value| !value.is_empty()), |this, sub| {
+            .when_some(sub_hint, |this, sub| {
+                // Provider/region sub-labels are secondary. Give the truncating
+                // primitive a definite width so a long label ellipsizes instead
+                // of being clipped; the row tooltip still carries the full text.
                 this.child(
                     truncating(sub)
-                        .max_w(px(72.0))
+                        .flex_none()
+                        .w(px(72.0))
                         .text_size(px(11.0))
                         .text_color(if selected {
                             colors.selection_text
@@ -604,7 +617,7 @@ impl ObjPortApp {
             .child(base.context_menu(move |menu, window, cx| {
                 tree_menu(menu, window, cx, menu_weak.clone(), &row, locale, colors)
             }))
-            .when_some(error, |this, error| {
+            .when_some(error_text, |this, error| {
                 this.child(
                     div()
                         .w_full()
@@ -1227,6 +1240,110 @@ fn node_key(id: &TreeNodeId) -> String {
         TreeNodeId::Folder(folder) => format!("folder:{}", folder.prefix()),
     }
 }
+
+/// Render one tree-row error line. Connection discovery failures use the
+/// account/discovery wording; a bucket/folder listing failure uses listing
+/// wording while keeping the same typed diagnostics and localization.
+fn tree_error_text(locale: Locale, error: &TreeRowError) -> String {
+    match error {
+        TreeRowError::Discovery(failure) => discovery_failure_text(locale, failure),
+        TreeRowError::Listing(failure) => listing_failure_text(locale, failure),
+    }
+}
+
+/// A localized message for a failed ListBuckets discovery, followed by the
+/// observable `RequestId`/`EC`/`Code`/`HostId` diagnostics.
+pub(crate) fn discovery_failure_text(locale: Locale, failure: &DiscoveryFailure) -> String {
+    let mut text = if let Some(message) = &failure.message {
+        message.clone()
+    } else {
+        let key = match &failure.kind {
+            BrowseErrorKind::InvalidAccessKey => "connection.failure.invalidAccessKey",
+            BrowseErrorKind::SignatureMismatch => "connection.failure.signature",
+            BrowseErrorKind::PermissionDenied => "connection.discoveryDenied",
+            BrowseErrorKind::Timeout => "connection.failure.timeout",
+            BrowseErrorKind::RegionMismatch(_) => "connection.failure.region",
+            BrowseErrorKind::NotFound => "connection.failure.notFound",
+            BrowseErrorKind::Unsupported => "connection.failure.unsupported",
+            BrowseErrorKind::Transient => "connection.failure.transient",
+            BrowseErrorKind::Versioning
+            | BrowseErrorKind::NotRestored
+            | BrowseErrorKind::AlreadyExists
+            | BrowseErrorKind::RangeInvalid
+            | BrowseErrorKind::Integrity
+            | BrowseErrorKind::Permanent => "connection.discoveryFailed",
+        };
+        tr(locale, key).to_owned()
+    };
+    push_failure_diagnostics(locale, failure, &mut text);
+    text
+}
+
+/// A localized message for a failed ListObjects/listing, followed by the same
+/// typed diagnostics. This is used by both the tree row and the open tab; the
+/// listing wording avoids the connection-probe phrasing for non-denied kinds.
+pub(crate) fn listing_failure_text(locale: Locale, failure: &DiscoveryFailure) -> String {
+    let mut text = if let Some(message) = &failure.message {
+        message.clone()
+    } else {
+        let key = match &failure.kind {
+            BrowseErrorKind::PermissionDenied => "tree.discoveryDenied",
+            _ => "tree.discoveryFailed",
+        };
+        tr(locale, key).to_owned()
+    };
+    push_failure_diagnostics(locale, failure, &mut text);
+    text
+}
+
+/// Append the structured wrong-region detail and the observable
+/// `RequestId`/`EC`/`Code`/`HostId` diagnostics. No raw adapter `Display` text
+/// is ever shown.
+fn push_failure_diagnostics(locale: Locale, failure: &DiscoveryFailure, text: &mut String) {
+    if let BrowseErrorKind::RegionMismatch(details) = &failure.kind {
+        text.push(' ');
+        text.push_str(&crate::ui::dialogs::state::fill(
+            if details.endpoint.is_some() {
+                tr(locale, "connection.failure.regionEndpoint")
+            } else {
+                tr(locale, "connection.failure.regionExpected")
+            },
+            &[
+                ("expected", details.expected.clone()),
+                ("endpoint", details.endpoint.clone().unwrap_or_default()),
+            ],
+        ));
+    }
+    if let Some(id) = &failure.request_id {
+        text.push(' ');
+        text.push_str(&crate::ui::dialogs::state::fill(
+            tr(locale, "connection.requestId"),
+            &[("id", id.clone())],
+        ));
+    }
+    if let Some(ec) = &failure.error_code {
+        text.push(' ');
+        text.push_str(&crate::ui::dialogs::state::fill(
+            tr(locale, "connection.ec"),
+            &[("ec", ec.clone())],
+        ));
+    }
+    if let Some(code) = &failure.service_code {
+        text.push(' ');
+        text.push_str(&crate::ui::dialogs::state::fill(
+            tr(locale, "connection.code"),
+            &[("code", code.clone())],
+        ));
+    }
+    if let Some(host_id) = &failure.host_id {
+        text.push(' ');
+        text.push_str(&crate::ui::dialogs::state::fill(
+            tr(locale, "connection.hostId"),
+            &[("id", host_id.clone())],
+        ));
+    }
+}
+
 fn format_speed(bytes_per_second: u64) -> String {
     if bytes_per_second == 0 {
         "—".to_owned()
@@ -1246,6 +1363,106 @@ mod tests {
         assert_eq!(format_speed(1000), "1000 B/s");
         assert_eq!(format_speed(1024), "1.0 KiB/s");
         assert_eq!(format_speed(1024 * 1024), "1.0 MiB/s");
+    }
+
+    #[test]
+    fn discovery_errors_are_localized_typed_messages_with_diagnostics() {
+        let failure = DiscoveryFailure {
+            kind: BrowseErrorKind::PermissionDenied,
+            request_id: Some("req-1".to_owned()),
+            error_code: Some("ec-1".to_owned()),
+            service_code: Some("AccessDenied".to_owned()),
+            host_id: Some("host-1".to_owned()),
+            message: None,
+        };
+
+        let zh = discovery_failure_text(Locale::Zh, &failure);
+        assert!(zh.contains("Bucket 发现被拒绝"), "{zh}");
+        assert!(zh.contains("RequestId"), "{zh}");
+        assert!(zh.contains("EC"), "{zh}");
+        assert!(
+            !zh.to_ascii_lowercase().contains("permission denied"),
+            "{zh}"
+        );
+
+        let en = discovery_failure_text(Locale::En, &failure);
+        assert!(en.contains("Bucket discovery was denied"), "{en}");
+        assert!(en.contains("Code: AccessDenied."), "{en}");
+        assert!(en.contains("HostId: host-1."), "{en}");
+        assert!(!en.contains("permission denied"), "{en}");
+
+        let mismatched = DiscoveryFailure {
+            kind: BrowseErrorKind::RegionMismatch(Box::new(
+                objport_core::browser::RegionMismatchDetails {
+                    expected: "cn-hangzhou".to_owned(),
+                    actual: "different region".to_owned(),
+                    endpoint: None,
+                },
+            )),
+            request_id: None,
+            error_code: None,
+            service_code: None,
+            host_id: None,
+            message: None,
+        };
+        let zh = discovery_failure_text(Locale::Zh, &mismatched);
+        assert!(zh.contains("cn-hangzhou"), "{zh}");
+        assert!(!zh.contains("different region"), "{zh}");
+
+        let with_endpoint = DiscoveryFailure {
+            kind: BrowseErrorKind::RegionMismatch(Box::new(
+                objport_core::browser::RegionMismatchDetails {
+                    expected: "cn-hangzhou".to_owned(),
+                    actual: "different region".to_owned(),
+                    endpoint: Some("oss-cn-beijing.aliyuncs.com".to_owned()),
+                },
+            )),
+            request_id: None,
+            error_code: None,
+            service_code: None,
+            host_id: None,
+            message: None,
+        };
+        let en = discovery_failure_text(Locale::En, &with_endpoint);
+        assert!(en.contains("oss-cn-beijing.aliyuncs.com"), "{en}");
+        assert!(en.contains("(not used)"), "{en}");
+    }
+
+    #[test]
+    fn listing_errors_are_localized_typed_failures() {
+        // A denied manual-bucket ListObjects keeps its typed diagnostics and
+        // renders a localized message, never the adapter's English prose.
+        let failure = DiscoveryFailure {
+            kind: BrowseErrorKind::PermissionDenied,
+            request_id: Some("req-2".to_owned()),
+            error_code: Some("ec-2".to_owned()),
+            service_code: Some("AccessDenied".to_owned()),
+            host_id: Some("host-2".to_owned()),
+            message: None,
+        };
+        let zh = tree_error_text(Locale::Zh, &TreeRowError::Listing(failure.clone()));
+        assert!(zh.contains("Bucket 列表被拒绝"), "{zh}");
+        assert!(zh.contains("RequestId"), "{zh}");
+        assert!(zh.contains("EC"), "{zh}");
+        assert!(zh.contains("Code"), "{zh}");
+        assert!(zh.contains("HostId"), "{zh}");
+        assert!(!zh.to_ascii_lowercase().contains("permission denied"));
+
+        // The open tab uses the same localized listing text.
+        assert_eq!(listing_failure_text(Locale::Zh, &failure), zh);
+
+        let provided = DiscoveryFailure {
+            kind: BrowseErrorKind::PermissionDenied,
+            request_id: None,
+            error_code: None,
+            service_code: None,
+            host_id: None,
+            message: Some("演示拒绝".to_owned()),
+        };
+        assert_eq!(
+            tree_error_text(Locale::Zh, &TreeRowError::Discovery(provided)),
+            "演示拒绝"
+        );
     }
 
     #[test]

@@ -7,7 +7,8 @@ use gpui_component::{h_flex, v_flex};
 use crate::browser_state::{InspectorKind, InspectorRestoreState, InspectorView};
 use crate::ui::shell::ObjPortApp;
 use crate::ui::strings::{
-    bytes, exact_bytes, format_utc_seconds, parse_utc_seconds, restore_expiry_summary, unix_now,
+    bytes, exact_bytes, format_utc_seconds, parse_utc_seconds, restore_expiry_summary,
+    restore_label, unix_now,
 };
 use crate::ui::theme::{hairline, ShellColors, PANEL_HEADER_HEIGHT};
 use crate::ui::widgets::{action_button, kv_row, pill};
@@ -164,6 +165,12 @@ impl ObjPortApp {
         cx: &mut gpui::Context<Self>,
     ) -> impl IntoElement {
         let mut fields = Vec::new();
+        // The status row and primary action must agree when a cached copy expires.
+        let now = unix_now();
+        let effective_restore = inspector
+            .restore
+            .clone()
+            .map(|state| effective_restore_state(state, now));
         if let Some(path) = &inspector.path {
             fields.push(kv_row(tr(locale, "inspector.path"), path.clone(), colors));
         }
@@ -181,11 +188,13 @@ impl ObjPortApp {
                 colors,
             ));
         }
-        if let Some(InspectorRestoreState::Restored { expiry }) = &inspector.restore {
-            let summary = restore_expiry_parts(expiry, locale)
-                .map(|(date, remaining)| format!("{date}\n{remaining}"))
-                .unwrap_or_else(|| expiry.clone());
-            fields.push(kv_row(tr(locale, "restore.expiry"), summary, colors));
+        if let Some((reported, effective)) =
+            inspector.restore.as_ref().zip(effective_restore.as_ref())
+        {
+            fields.extend(
+                inspector_restore_fields(reported, effective, locale, now, local_utc_offset)
+                    .map(|(label, value)| kv_row(label, value, colors)),
+            );
         }
         if let Some(etag) = &inspector.etag {
             fields.push(kv_row(tr(locale, "inspector.etag"), etag.clone(), colors));
@@ -220,14 +229,6 @@ impl ObjPortApp {
             .as_deref()
             .zip(self.browser.active_folder())
             .map(|(key, folder)| super::objects::copy_reference(folder.bucket().name(), key));
-        // The provider-reported `Restored` state stops being actionable at its
-        // parseable expiry. Both the pill below and the primary button use this
-        // one effective state so an expired cached copy offers Restore, never
-        // Download.
-        let effective_restore = inspector
-            .restore
-            .clone()
-            .map(|state| effective_restore_state(state, unix_now()));
         let download = matches!(
             effective_restore.as_ref(),
             Some(InspectorRestoreState::Standard | InspectorRestoreState::Restored { .. })
@@ -267,10 +268,6 @@ impl ObjPortApp {
                     class_background(class, colors),
                     class_foreground(class, colors),
                 )))
-            })
-            .when_some(effective_restore, |this, restore| {
-                let (label, background, foreground) = restore_pill(restore, locale, colors);
-                this.child(div().flex().child(pill(label, background, foreground)))
             })
             .child(v_flex().gap(px(8.0)).children(fields))
             .when(head_loading, |this| {
@@ -372,33 +369,27 @@ fn class_foreground(class: objport_core::StorageClass, colors: ShellColors) -> g
     }
 }
 
-fn restore_pill(
-    restore: InspectorRestoreState,
+fn inspector_restore_fields(
+    reported: &InspectorRestoreState,
+    effective: &InspectorRestoreState,
     locale: Locale,
-    colors: ShellColors,
-) -> (&'static str, gpui::Hsla, gpui::Hsla) {
-    match restore {
-        InspectorRestoreState::Standard => (
-            tr(locale, "restore.standard"),
-            colors.std_bg,
-            colors.std_text,
-        ),
-        InspectorRestoreState::Unrestored => {
-            (tr(locale, "restore.unrestored"), colors.std_bg, colors.warn)
+    now: i64,
+    offset_at: impl FnOnce(i64) -> Option<i64>,
+) -> impl Iterator<Item = (&'static str, String)> {
+    let expiry = match reported {
+        InspectorRestoreState::Restored { expiry } => {
+            let value = expiry_parts(expiry, locale, now, offset_at)
+                .map(|(date, remaining)| format!("{date}\n{remaining}"))
+                .unwrap_or_else(|| expiry.clone());
+            Some((tr(locale, "restore.expiry"), value))
         }
-        InspectorRestoreState::InProgress => (
-            tr(locale, "restore.inProgress"),
-            colors.deep_bg,
-            colors.warn,
-        ),
-        InspectorRestoreState::Restored { .. } => {
-            (tr(locale, "restore.restored"), colors.deep_bg, colors.ok)
-        }
-    }
-}
-
-pub(super) fn restore_expiry_parts(expiry: &str, locale: Locale) -> Option<(String, String)> {
-    expiry_parts(expiry, locale, unix_now(), local_utc_offset)
+        _ => None,
+    };
+    std::iter::once((
+        tr(locale, "inspector.restore"),
+        restore_label(locale, effective).to_owned(),
+    ))
+    .chain(expiry)
 }
 
 /// Apply the locally parsed expiry to a provider-reported `Restored` state.
@@ -424,7 +415,7 @@ fn expiry_has_passed(expiry: &str, now: i64) -> bool {
     parse_utc_seconds(expiry).is_some_and(|seconds| seconds <= now)
 }
 
-fn expiry_parts(
+pub(super) fn expiry_parts(
     expiry: &str,
     locale: Locale,
     now: i64,
@@ -458,7 +449,7 @@ fn expiry_parts(
 }
 
 #[cfg(target_os = "macos")]
-fn local_utc_offset(unix_seconds: i64) -> Option<i64> {
+pub(super) fn local_utc_offset(unix_seconds: i64) -> Option<i64> {
     use std::ffi::c_void;
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -482,13 +473,81 @@ fn local_utc_offset(unix_seconds: i64) -> Option<i64> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn local_utc_offset(_: i64) -> Option<i64> {
+pub(super) fn local_utc_offset(_: i64) -> Option<i64> {
     None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_restore_fields_show_all_three_states_in_both_locales() {
+        let restored = InspectorRestoreState::Restored {
+            expiry: "2026-12-09T18:00:00Z".into(),
+        };
+        let now = 1_796_839_200 - 86_401;
+        for (locale, label, unrestored, restoring, ready, expiry_label, expiry_value) in [
+            (
+                Locale::En,
+                "Restore status",
+                "Not restored",
+                "Restoring",
+                "Restored",
+                "Restore expiry",
+                "2026-12-10 02:00\n2 days left",
+            ),
+            (
+                Locale::Zh,
+                "解冻状态",
+                "未解冻",
+                "解冻中",
+                "已解冻",
+                "解冻到期时间",
+                "2026-12-10 02:00\n剩余 2 天",
+            ),
+        ] {
+            for (state, status, expiry) in [
+                (&InspectorRestoreState::Unrestored, unrestored, None),
+                (&InspectorRestoreState::InProgress, restoring, None),
+                (&restored, ready, Some((expiry_label, expiry_value))),
+            ] {
+                let mut fields =
+                    inspector_restore_fields(state, state, locale, now, |_| Some(8 * 3600));
+                assert_eq!(fields.next(), Some((label, status.to_owned())));
+                assert_eq!(
+                    fields.next(),
+                    expiry.map(|(label, value)| (label, value.to_owned()))
+                );
+                assert_eq!(fields.next(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn inspector_restore_fields_distinguish_expired_from_unparseable_expiry() {
+        let now = 1_796_839_200;
+        for (expiry, status, value) in [
+            (
+                "2026-12-09T18:00:00Z",
+                "Not restored",
+                "2026-12-10 02:00\nExpired",
+            ),
+            ("not a date", "Restored", "not a date"),
+        ] {
+            let reported = InspectorRestoreState::Restored {
+                expiry: expiry.into(),
+            };
+            let effective = effective_restore_state(reported.clone(), now);
+            let fields = inspector_restore_fields(&reported, &effective, Locale::En, now, |_| {
+                Some(8 * 3600)
+            });
+            assert!(fields.eq([
+                ("Restore status", status.to_owned()),
+                ("Restore expiry", value.to_owned()),
+            ]));
+        }
+    }
 
     #[test]
     fn restore_expiry_uses_local_clock_and_localized_days() {

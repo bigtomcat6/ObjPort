@@ -392,7 +392,8 @@ impl DemoWorld {
 
     /// Build a browser state that matches the design's default opening tree:
     /// personal connection expanded, photo-archive/RAW/2024 open, Tokyo and the
-    /// Singapore client-deliveries folder as tabs, with DSC01022 selected.
+    /// Singapore client-deliveries folder as tabs, with the restored
+    /// DSC01023.ARW row selected so the inspector shows its expiry.
     pub fn seed_browser_state(&self) -> crate::browser_state::BrowserState {
         use crate::browser_state::{
             BrowserState, BucketId, ConnectionId, FolderId, RowId, SelectMode,

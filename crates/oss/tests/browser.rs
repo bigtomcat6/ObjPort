@@ -235,6 +235,8 @@ async fn discovery_maps_access_denied_with_request_id_and_ec_without_leaking_tex
     assert!(matches!(error.kind, BrowseErrorKind::PermissionDenied));
     assert_eq!(error.request_id.as_deref(), Some("request-1"));
     assert_eq!(error.error_code.as_deref(), Some("ec-1"));
+    assert_eq!(error.service_code(), Some("AccessDenied"));
+    assert_eq!(error.host_id(), Some("host-1"));
     let rendered = error.to_string();
     assert!(!rendered.contains("secret"));
     assert!(!rendered.contains("host-1"));

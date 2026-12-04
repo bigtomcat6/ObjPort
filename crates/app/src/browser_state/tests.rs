@@ -7,7 +7,8 @@
 use std::collections::BTreeMap;
 
 use objport_core::browser::{
-    BrowseError, Bucket, BucketPage, DirectoryPage, ObjectDetails, ObjectEntry, RestoreState,
+    BrowseError, BrowseErrorKind, Bucket, BucketPage, DirectoryPage, ObjectDetails, ObjectEntry,
+    RestoreState,
 };
 use objport_core::{Checksum, ChecksumAlgorithm, ObjectKey, StorageClass};
 
@@ -151,6 +152,73 @@ fn denied_discovery_enables_manual_bucket_insertion() {
 }
 
 #[test]
+fn denied_manual_bucket_listing_keeps_typed_service_diagnostics() {
+    let mut state = startup();
+    let manual = state
+        .add_manual_bucket(&connection(), "raw-2025-sg", "ap-southeast-1")
+        .expect("manual bucket");
+    state.set_connection_expanded(&connection(), true);
+    let opened = state.open_folder(FolderId::root(manual.clone()));
+    let job = opened.list.expect("root list job");
+
+    let error = BrowseError::permission_denied()
+        .with_request_id("request-9")
+        .with_error_code("ec-9")
+        .with_service_diagnostics(Some("AccessDenied".to_owned()), Some("host-9".to_owned()));
+    assert!(state.apply_list_page(&job, Err(error)));
+
+    // The tree row retains the typed listing failure, not English adapter text.
+    let row = state
+        .tree_rows()
+        .into_iter()
+        .find(|row| matches!(&row.id, TreeNodeId::Bucket(id) if id == &manual))
+        .expect("manual bucket tree row");
+    match row.error {
+        Some(TreeRowError::Listing(failure)) => {
+            assert_eq!(failure.kind, BrowseErrorKind::PermissionDenied);
+            assert_eq!(failure.request_id.as_deref(), Some("request-9"));
+            assert_eq!(failure.error_code.as_deref(), Some("ec-9"));
+            assert_eq!(failure.service_code.as_deref(), Some("AccessDenied"));
+            assert_eq!(failure.host_id.as_deref(), Some("host-9"));
+            assert!(failure.message.is_none());
+        }
+        other => panic!("expected a typed listing failure, got {other:?}"),
+    }
+
+    // The open tab exposes the same typed failure for its localized error view.
+    let tab = state
+        .tabs()
+        .into_iter()
+        .find(|tab| tab.id == opened.tab)
+        .expect("open tab");
+    let failure = tab.error.expect("tab listing failure");
+    assert_eq!(failure.kind, BrowseErrorKind::PermissionDenied);
+    assert_eq!(failure.service_code.as_deref(), Some("AccessDenied"));
+    assert_eq!(failure.host_id.as_deref(), Some("host-9"));
+}
+
+#[test]
+fn denied_discovery_keeps_typed_diagnostics_for_localized_rendering() {
+    let mut state = startup();
+    let job = state.request_discovery(&connection()).expect("first job");
+    let error = BrowseError::permission_denied()
+        .with_request_id("request-1")
+        .with_error_code("ec-1");
+    assert!(state.apply_bucket_page(&job, Err(error)));
+
+    let row = &state.tree_rows()[0];
+    match &row.error {
+        Some(TreeRowError::Discovery(failure)) => {
+            assert_eq!(failure.kind, BrowseErrorKind::PermissionDenied);
+            assert_eq!(failure.request_id.as_deref(), Some("request-1"));
+            assert_eq!(failure.error_code.as_deref(), Some("ec-1"));
+            assert!(failure.message.is_none());
+        }
+        other => panic!("expected a typed discovery failure, got {other:?}"),
+    }
+}
+
+#[test]
 fn discovery_pages_dedup_and_advance() {
     let mut state = startup();
     let job = state.request_discovery(&connection()).expect("first job");
@@ -277,10 +345,15 @@ fn refresh_invalidates_stale_pages() {
     let failed = state.ensure_folder_listing(&FolderId::new(bucket(), "broken/"));
     let job = failed.expect("job");
     assert!(state.apply_list_page(&job, Err(BrowseError::timeout())));
-    assert_eq!(
-        state.folder_error(&FolderId::new(bucket(), "broken/")),
-        Some("request timed out")
-    );
+    let failure = state
+        .folder_error(&FolderId::new(bucket(), "broken/"))
+        .expect("listing failure");
+    assert_eq!(failure.kind, BrowseErrorKind::Timeout);
+    assert!(failure.request_id.is_none());
+    assert!(failure.error_code.is_none());
+    assert!(failure.service_code.is_none());
+    assert!(failure.host_id.is_none());
+    assert!(failure.message.is_none());
 }
 
 #[test]

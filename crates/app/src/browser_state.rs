@@ -265,14 +265,59 @@ impl fmt::Display for BrowserError {
 
 impl std::error::Error for BrowserError {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveryFailure {
+    /// Originating diagnostic type from the browse layer.
+    pub kind: BrowseErrorKind,
+    pub request_id: Option<String>,
+    pub error_code: Option<String>,
+    /// Sanitized OSS service `Code`, retained alongside `RequestId`/`EC`.
+    pub service_code: Option<String>,
+    /// Sanitized OSS `HostId` diagnostic.
+    pub host_id: Option<String>,
+    /// A caller-supplied, already-localized explanation (demo fixtures).
+    pub message: Option<String>,
+}
+
+impl DiscoveryFailure {
+    pub fn from_error(error: &BrowseError) -> Self {
+        Self {
+            kind: error.kind.clone(),
+            request_id: error.request_id.clone(),
+            error_code: error.error_code.clone(),
+            service_code: error.service_code().map(str::to_owned),
+            host_id: error.host_id().map(str::to_owned),
+            message: None,
+        }
+    }
+    pub fn provided(kind: BrowseErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            request_id: None,
+            error_code: None,
+            service_code: None,
+            host_id: None,
+            message: Some(message.into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeRowError {
+    /// Account-level discovery (ListBuckets) failed for a connection.
+    Discovery(DiscoveryFailure),
+    /// A bucket/folder listing failed.
+    Listing(DiscoveryFailure),
+}
+
 /// State of the account-scoped bucket discovery for one connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DiscoveryStatus {
     NotStarted,
     Loading,
     Loaded,
-    Denied(String),
-    Failed(String),
+    Denied(DiscoveryFailure),
+    Failed(DiscoveryFailure),
 }
 
 impl DiscoveryStatus {
@@ -315,7 +360,7 @@ pub struct TreeRow {
     pub selected: bool,
     pub loading: bool,
     pub manual: bool,
-    pub error: Option<String>,
+    pub error: Option<TreeRowError>,
 }
 
 /// Read model for one open tab.
@@ -326,7 +371,8 @@ pub struct TabView {
     pub path: String,
     pub active: bool,
     pub loading: bool,
-    pub error: Option<String>,
+    /// Typed tab/folder listing failure retained for localized rendering.
+    pub error: Option<DiscoveryFailure>,
     pub row_count: usize,
 }
 
@@ -563,7 +609,10 @@ struct FolderListing {
     loaded_once: bool,
     loading: bool,
     job: Option<u64>,
-    error: Option<String>,
+    /// Typed listing failure retained for localized rendering. `None` when no
+    /// error is active; demo fixtures may still supply a pre-localized message
+    /// via [`DiscoveryFailure::provided`].
+    error: Option<DiscoveryFailure>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -920,11 +969,16 @@ impl BrowserState {
     }
 
     /// Mark account discovery as denied and enable the manual path. Any
-    /// outstanding discovery page is made stale.
+    /// outstanding discovery page is made stale. `message` is a caller-supplied,
+    /// already-localized explanation (demo fixtures); real probe failures use
+    /// [`Self::apply_bucket_page`] and the typed `DiscoveryFailure`.
     pub fn discovery_denied(&mut self, connection: &ConnectionId, message: impl Into<String>) {
         if let Some(node) = self.connections.get_mut(connection) {
             node.discovery_job = None;
-            node.discovery = DiscoveryStatus::Denied(message.into());
+            node.discovery = DiscoveryStatus::Denied(DiscoveryFailure::provided(
+                BrowseErrorKind::PermissionDenied,
+                message,
+            ));
         }
     }
 
@@ -1015,10 +1069,11 @@ impl BrowserState {
             }
             Err(error) => {
                 node.bucket_next = job.cursor.clone();
+                let failure = DiscoveryFailure::from_error(&error);
                 node.discovery = if error.kind() == &BrowseErrorKind::PermissionDenied {
-                    DiscoveryStatus::Denied(error.to_string())
+                    DiscoveryStatus::Denied(failure)
                 } else {
-                    DiscoveryStatus::Failed(error.to_string())
+                    DiscoveryStatus::Failed(failure)
                 };
                 true
             }
@@ -1086,8 +1141,8 @@ impl BrowserState {
                 loading: matches!(connection.discovery, DiscoveryStatus::Loading),
                 manual: false,
                 error: match &connection.discovery {
-                    DiscoveryStatus::Denied(message) | DiscoveryStatus::Failed(message) => {
-                        Some(message.clone())
+                    DiscoveryStatus::Denied(failure) | DiscoveryStatus::Failed(failure) => {
+                        Some(TreeRowError::Discovery(failure.clone()))
                     }
                     _ => None,
                 },
@@ -1112,7 +1167,9 @@ impl BrowserState {
                     selected: active == Some(&root),
                     loading: listing.is_some_and(|listing| listing.loading),
                     manual: bucket_node.manual,
-                    error: listing.and_then(|listing| listing.error.clone()),
+                    error: listing
+                        .and_then(|listing| listing.error.clone())
+                        .map(TreeRowError::Listing),
                 });
                 if bucket_node.expanded {
                     let mut visited = BTreeSet::new();
@@ -1155,7 +1212,9 @@ impl BrowserState {
                 selected: active == Some(&folder),
                 loading: folder_listing.is_some_and(|listing| listing.loading),
                 manual: false,
-                error: folder_listing.and_then(|listing| listing.error.clone()),
+                error: folder_listing
+                    .and_then(|listing| listing.error.clone())
+                    .map(TreeRowError::Listing),
             });
             if expanded {
                 self.push_folder_tree_rows(&folder, depth + 1, active, visited, rows);
@@ -1185,10 +1244,10 @@ impl BrowserState {
             .is_some_and(|listing| listing.next.is_some())
     }
 
-    pub fn folder_error(&self, folder: &FolderId) -> Option<&str> {
+    pub fn folder_error(&self, folder: &FolderId) -> Option<&DiscoveryFailure> {
         self.folders
             .get(folder)
-            .and_then(|listing| listing.error.as_deref())
+            .and_then(|listing| listing.error.as_ref())
     }
 
     /// Ensure the first page of a folder is loaded. Returns a job only when a
@@ -1290,7 +1349,7 @@ impl BrowserState {
                 true
             }
             Err(error) => {
-                listing.error = Some(error.to_string());
+                listing.error = Some(DiscoveryFailure::from_error(&error));
                 true
             }
         }

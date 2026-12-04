@@ -94,12 +94,18 @@ pub enum ProbeState {
     ProbeRestricted {
         request_id: Option<String>,
         ec: Option<String>,
+        service_code: Option<String>,
+        host_id: Option<String>,
     },
     ProbeFailed {
         kind: ProbeFailureKind,
         request_id: Option<String>,
         ec: Option<String>,
-        detail: Option<String>,
+        service_code: Option<String>,
+        host_id: Option<String>,
+        /// Structured wrong-region data; the renderer composes a localized
+        /// message instead of using raw adapter prose.
+        region: Option<objport_core::browser::RegionMismatchDetails>,
     },
 }
 
@@ -1133,6 +1139,8 @@ mod tests {
         let restricted = ProbeState::ProbeRestricted {
             request_id: None,
             ec: None,
+            service_code: None,
+            host_id: None,
         };
         assert!(!connection_save_allowed(
             &restricted,

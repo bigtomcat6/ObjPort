@@ -333,13 +333,25 @@ impl BrowseErrorKind {
     }
 }
 
-/// Provider-neutral browsing error. `request_id`/`error_code` are retained for
-/// diagnosis; the provider's secret material is never retained.
+/// Sanitized OSS service diagnostics retained alongside `RequestId`/`EC`.
+/// Boxed in [`BrowseError`] so the neutral error stays small enough for
+/// `Result` boundaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceDiagnostics {
+    pub service_code: Option<String>,
+    pub host_id: Option<String>,
+}
+
+/// Provider-neutral browsing error. `request_id`/`error_code`/`service` are
+/// retained for diagnosis; the provider's secret material is never retained.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BrowseError {
     pub kind: BrowseErrorKind,
     pub request_id: Option<String>,
     pub error_code: Option<String>,
+    /// Sanitized service `Code`/`HostId`; `None` when neither was reported.
+    #[serde(default)]
+    pub service: Option<Box<ServiceDiagnostics>>,
     pub detail: Option<String>,
 }
 
@@ -349,6 +361,7 @@ impl BrowseError {
             kind,
             request_id: None,
             error_code: None,
+            service: None,
             detail: None,
         }
     }
@@ -442,6 +455,41 @@ impl BrowseError {
         self.request_id = request_id;
         self.error_code = error_code;
         self
+    }
+
+    /// Retain sanitized service `Code` and `HostId` diagnostics alongside
+    /// `RequestId`/`EC`. Callers must supply already-sanitized values; the SDK
+    /// adapter passes through its redactor-cleaned service fields so no raw
+    /// header text or credential material reaches the UI. Stored boxed to keep
+    /// the neutral error small when neither value is reported.
+    pub fn with_service_diagnostics(
+        mut self,
+        service_code: Option<String>,
+        host_id: Option<String>,
+    ) -> Self {
+        self.service = if service_code.is_none() && host_id.is_none() {
+            None
+        } else {
+            Some(Box::new(ServiceDiagnostics {
+                service_code,
+                host_id,
+            }))
+        };
+        self
+    }
+
+    /// Sanitized service `Code`, if the provider reported one.
+    pub fn service_code(&self) -> Option<&str> {
+        self.service
+            .as_deref()
+            .and_then(|service| service.service_code.as_deref())
+    }
+
+    /// Sanitized service `HostId`, if the provider reported one.
+    pub fn host_id(&self) -> Option<&str> {
+        self.service
+            .as_deref()
+            .and_then(|service| service.host_id.as_deref())
     }
 
     pub fn kind(&self) -> &BrowseErrorKind {
