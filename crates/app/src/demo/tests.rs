@@ -283,12 +283,29 @@ fn seeded_browser_state_matches_the_design_opening() {
         .any(|crumb| crumb.label == "Tokyo" && crumb.current));
     let rows = state.rows();
     assert!(rows.iter().any(|row| row.name == "Raw files"));
-    assert!(rows.iter().any(|row| row.name == "DSC01022.ARW"));
+    for name in ["DSC01021.ARW", "DSC01022.ARW", "DSC01023.ARW"] {
+        assert!(
+            rows.iter().any(|row| row.name == name),
+            "the three archive states must share the opening table: {name}"
+        );
+    }
     assert_eq!(state.selection_count(), 1);
+    // The ready row is the selection, so the inspector shows the restore
+    // expiry beside the three archive rows.
+    let inspector = state.inspector();
+    assert_eq!(inspector.name.as_deref(), Some("DSC01023.ARW"));
+    assert!(matches!(
+        inspector.restore,
+        Some(crate::browser_state::InspectorRestoreState::Restored { .. })
+    ));
 
     let zh = world(DemoScenario::ZhLight).seed_browser_state();
     assert!(zh.tree_rows().iter().any(|row| row.label == "个人账号"));
     assert!(zh.rows().iter().any(|row| row.name == "原片"));
+    assert!(zh
+        .rows()
+        .iter()
+        .any(|row| row.name == "DSC01023.ARW" && row.selected));
     assert!(zh.breadcrumbs().iter().any(|crumb| crumb.label == "东京"));
 }
 

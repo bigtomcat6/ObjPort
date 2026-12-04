@@ -257,6 +257,7 @@ pub(crate) fn map_browse_error(configured_region: &str, error: SdkError) -> Brow
             }
             mapped.request_id = error.diagnostics.request_id.clone();
             mapped.error_code = error.diagnostics.ec.clone();
+            mapped = mapped.with_service_diagnostics(None, error.diagnostics.host_id.clone());
             mapped
         }
         SdkError::Service(service) => browse_service_error(configured_region, &service),
@@ -275,6 +276,8 @@ pub(crate) fn map_browse_head_error(configured_region: &str, error: SdkError) ->
                         .with_detail("OSS reported NoSuchKey for HeadObject");
                     mapped.request_id = service.request_id.clone();
                     mapped.error_code = service.ec.clone();
+                    mapped = mapped
+                        .with_service_diagnostics(service.code.clone(), service.host_id.clone());
                     mapped
                 }
                 Some(_) => {
@@ -282,6 +285,8 @@ pub(crate) fn map_browse_head_error(configured_region: &str, error: SdkError) ->
                         .with_detail(browse_service_detail(service));
                     mapped.request_id = service.request_id.clone();
                     mapped.error_code = service.ec.clone();
+                    mapped = mapped
+                        .with_service_diagnostics(service.code.clone(), service.host_id.clone());
                     mapped
                 }
             };
@@ -316,7 +321,8 @@ fn browse_service_error(configured_region: &str, error: &ServiceError) -> Browse
             "different region".to_owned(),
             error.endpoint.clone(),
         )
-        .with_detail(detail);
+        .with_detail(detail)
+        .with_service_diagnostics(error.code.clone(), error.host_id.clone());
         mapped.request_id = error.request_id.clone();
         mapped.error_code = error.ec.clone();
         return mapped;
@@ -342,7 +348,9 @@ fn browse_service_error(configured_region: &str, error: &ServiceError) -> Browse
         BrowseErrorKind::Permanent
     };
 
-    let mut mapped = BrowseError::new(kind).with_detail(detail);
+    let mut mapped = BrowseError::new(kind)
+        .with_detail(detail)
+        .with_service_diagnostics(error.code.clone(), error.host_id.clone());
     mapped.request_id = error.request_id.clone();
     mapped.error_code = error.ec.clone();
     mapped
@@ -628,6 +636,8 @@ mod tests {
         assert!(matches!(mapped.kind, BrowseErrorKind::PermissionDenied));
         assert_eq!(mapped.request_id.as_deref(), Some("browse-request"));
         assert_eq!(mapped.error_code.as_deref(), Some("browse-ec"));
+        assert_eq!(mapped.service_code(), Some("AccessDenied"));
+        assert_eq!(mapped.host_id(), Some("reflected-host.example"));
         let text = mapped.to_string();
         assert!(!text.contains("reflected"));
         assert!(!text.contains("secret"));

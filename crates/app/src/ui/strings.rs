@@ -5,7 +5,7 @@
 //! [`crate::i18n::tr`], with a small set of runtime values (counts, byte sizes,
 //! paths) formatted by the shell.
 
-use crate::{tr, Locale};
+use crate::{browser_state::InspectorRestoreState, tr, Locale};
 
 /// Human byte size in the compact shell style. Every visible size, speed and
 /// fragment byte count uses this one IEC family (B, KiB, MiB, GiB, TiB) so the
@@ -210,6 +210,16 @@ pub fn restore_expiry_summary(expiry: &str, locale: Locale, now: i64) -> Option<
             tr(locale, key).replace("{count}", &days.to_string())
         )
     })
+}
+
+pub(super) fn restore_label(locale: Locale, state: &InspectorRestoreState) -> &'static str {
+    let key = match state {
+        InspectorRestoreState::Standard => "restore.standard",
+        InspectorRestoreState::Unrestored => "restore.unrestored",
+        InspectorRestoreState::InProgress => "restore.inProgress",
+        InspectorRestoreState::Restored { .. } => "restore.restored",
+    };
+    tr(locale, key)
 }
 
 /// Format a count compactly.

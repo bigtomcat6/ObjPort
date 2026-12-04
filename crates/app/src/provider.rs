@@ -35,7 +35,7 @@ use async_trait::async_trait;
 
 use objport_core::browser::{
     BrowseError, BrowseErrorKind, BrowseStorageHandle, Bucket, BucketPage, Discovery,
-    DiscoveryHandle,
+    DiscoveryHandle, RegionMismatchDetails,
 };
 use objport_core::Target;
 use thiserror::Error;
@@ -92,6 +92,8 @@ pub enum ConnectionTest {
     RestrictedListAccess {
         request_id: Option<String>,
         ec: Option<String>,
+        service_code: Option<String>,
+        host_id: Option<String>,
     },
     /// The connection cannot be used as supplied.
     Unusable(ProviderFailure),
@@ -132,14 +134,18 @@ pub enum ProviderFailureKind {
 }
 
 /// Localized-facing failure data. It contains no provider message, signed URL
-/// or credential material; `request_id`/`ec` are opaque diagnostics.
+/// or credential material; `request_id`/`ec`/`service_code`/`host_id` are
+/// opaque diagnostics. The only structured provider text retained is a
+/// wrong-region triple, which the UI renders from locale strings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderFailure {
     pub kind: ProviderFailureKind,
     pub request_id: Option<String>,
     pub ec: Option<String>,
-    /// Safe adapter text, never a raw OSS error body.
-    pub detail: Option<String>,
+    pub service_code: Option<String>,
+    pub host_id: Option<String>,
+    /// Present for a wrong-region response; never used to route credentials.
+    pub region: Option<RegionMismatchDetails>,
 }
 
 /// Build discovery for the connection's regional/custom endpoint. No request is
@@ -734,7 +740,9 @@ impl ProviderRegistry {
                     kind: ProviderFailureKind::Configuration,
                     request_id: None,
                     ec: None,
-                    detail: Some("connection is not in the saved profile".to_owned()),
+                    service_code: None,
+                    host_id: None,
+                    region: None,
                 }),
             },
         }
@@ -911,9 +919,13 @@ fn classify_probe(
             truncated: page.next.is_some(),
         },
         Err(error) if matches!(&error.kind, BrowseErrorKind::PermissionDenied) => {
+            let service_code = error.service_code().map(str::to_owned);
+            let host_id = error.host_id().map(str::to_owned);
             ConnectionTest::RestrictedListAccess {
                 request_id: error.request_id,
                 ec: error.error_code,
+                service_code,
+                host_id,
             }
         }
         Err(error) => ConnectionTest::Unusable(failure_from_browse(error)),
@@ -937,24 +949,19 @@ fn failure_from_browse(error: BrowseError) -> ProviderFailure {
         BrowseErrorKind::Transient => ProviderFailureKind::Transient,
         BrowseErrorKind::Permanent => ProviderFailureKind::Permanent,
     };
-    let detail = match &error.kind {
-        BrowseErrorKind::RegionMismatch(details) => Some(match &details.endpoint {
-            Some(endpoint) => format!(
-                "configured region {} does not match the bucket; OSS reported endpoint {} (not used)",
-                details.expected, endpoint
-            ),
-            None => format!(
-                "configured region {} does not match the bucket ({})",
-                details.expected, details.actual
-            ),
-        }),
-        _ => error.detail.clone(),
+    let region = match &error.kind {
+        BrowseErrorKind::RegionMismatch(details) => Some((**details).clone()),
+        _ => None,
     };
+    let service_code = error.service_code().map(str::to_owned);
+    let host_id = error.host_id().map(str::to_owned);
     ProviderFailure {
         kind,
         request_id: error.request_id,
         ec: error.error_code,
-        detail,
+        service_code,
+        host_id,
+        region,
     }
 }
 
@@ -967,11 +974,16 @@ fn configuration_failure(error: ProviderError) -> ProviderFailure {
             ProviderFailureKind::Configuration
         }
     };
+    // The Display/Debug text of a configuration or credential error is English
+    // adapter prose and may quote local details. Keep only the originating
+    // typed kind; the dialog renders a localized message for it.
     ProviderFailure {
         kind,
         request_id: None,
         ec: None,
-        detail: Some(error.to_string()),
+        service_code: None,
+        host_id: None,
+        region: None,
     }
 }
 
@@ -1725,17 +1737,27 @@ mod tests {
     fn access_denied_is_a_saveable_restricted_probe() {
         let result = classify_probe(Err(BrowseError::permission_denied()
             .with_request_id("request-1")
-            .with_error_code("ec-1")));
+            .with_error_code("ec-1")
+            .with_service_diagnostics(Some("AccessDenied".into()), Some("host-1".into()))));
         match result {
-            ConnectionTest::RestrictedListAccess { request_id, ec } => {
+            ConnectionTest::RestrictedListAccess {
+                request_id,
+                ec,
+                service_code,
+                host_id,
+            } => {
                 assert_eq!(request_id.as_deref(), Some("request-1"));
                 assert_eq!(ec.as_deref(), Some("ec-1"));
+                assert_eq!(service_code.as_deref(), Some("AccessDenied"));
+                assert_eq!(host_id.as_deref(), Some("host-1"));
             }
             other => panic!("expected restricted access, got {other:?}"),
         }
         assert!(ConnectionTest::RestrictedListAccess {
             request_id: None,
-            ec: None
+            ec: None,
+            service_code: None,
+            host_id: None
         }
         .can_save());
     }
@@ -1753,6 +1775,37 @@ mod tests {
         let test = classify_probe(Err(BrowseError::timeout()));
         assert!(!test.can_save());
         assert_eq!(test.failure().unwrap().kind, ProviderFailureKind::Timeout);
+    }
+
+    #[test]
+    fn wrong_region_probe_keeps_structured_region_and_no_raw_detail() {
+        let failure = failure_from_browse(
+            BrowseError::region_mismatch(
+                "cn-hangzhou",
+                "different region",
+                Some("oss-cn-beijing.aliyuncs.com".to_owned()),
+            )
+            .with_request_id("request-3")
+            .with_error_code("ec-3"),
+        );
+        assert_eq!(failure.kind, ProviderFailureKind::RegionMismatch);
+        let region = failure.region.expect("structured region retained");
+        assert_eq!(region.expected, "cn-hangzhou");
+        assert_eq!(
+            region.endpoint.as_deref(),
+            Some("oss-cn-beijing.aliyuncs.com")
+        );
+        assert_eq!(failure.request_id.as_deref(), Some("request-3"));
+        assert_eq!(failure.ec.as_deref(), Some("ec-3"));
+    }
+
+    #[test]
+    fn configuration_failure_keeps_only_the_typed_kind() {
+        let failure = configuration_failure(ProviderError::MissingSecret);
+        assert_eq!(failure.kind, ProviderFailureKind::MissingSecret);
+        assert!(failure.region.is_none());
+        assert!(failure.request_id.is_none());
+        assert!(failure.ec.is_none());
     }
 
     #[test]
@@ -1796,7 +1849,7 @@ mod tests {
         let (endpoint, worker) = one_shot(
             "403 Forbidden",
             "<Error><Code>AccessDenied</Code><Message>reflected secret</Message>\
-             <RequestId>request-1</RequestId><EC>ec-1</EC></Error>",
+             <RequestId>request-1</RequestId><HostId>host-1</HostId><EC>ec-1</EC></Error>",
         );
         let mut saved = connection(false);
         saved.endpoint = EndpointMode::custom(endpoint);
@@ -1808,9 +1861,16 @@ mod tests {
         let result = runtime.block_on(test_connection(&saved, &secret));
         let _ = worker.join().unwrap();
         match result {
-            ConnectionTest::RestrictedListAccess { request_id, ec } => {
+            ConnectionTest::RestrictedListAccess {
+                request_id,
+                ec,
+                service_code,
+                host_id,
+            } => {
                 assert_eq!(request_id.as_deref(), Some("request-1"));
                 assert_eq!(ec.as_deref(), Some("ec-1"));
+                assert_eq!(service_code.as_deref(), Some("AccessDenied"));
+                assert_eq!(host_id.as_deref(), Some("host-1"));
             }
             other => panic!("expected restricted access, got {other:?}"),
         }

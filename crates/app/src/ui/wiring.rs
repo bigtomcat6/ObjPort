@@ -110,7 +110,10 @@ impl ObjPortApp {
                         tr(self.locale, "action.connectionSaved"),
                     );
                 }
-                Err(error) => self.set_toast(ToastLevel::Error, error.to_string()),
+                Err(error) => self.set_toast(
+                    ToastLevel::Error,
+                    tr(self.locale, connections_error_key(&error)),
+                ),
             }
             return;
         }
@@ -158,13 +161,16 @@ impl ObjPortApp {
                             }
                             Some((Err(error), _)) => {
                                 this.rebuild_browser_from_profile(cx);
-                                this.set_toast(ToastLevel::Error, error.to_string());
+                                this.set_toast(
+                                    ToastLevel::Error,
+                                    tr(this.locale, connections_error_key(&error)),
+                                );
                             }
                             None => {
                                 this.rebuild_browser_from_profile(cx);
                                 this.set_toast(
                                     ToastLevel::Error,
-                                    "The connection save worker stopped unexpectedly.",
+                                    tr(this.locale, "connection.error.saveWorker"),
                                 );
                             }
                         }
@@ -173,12 +179,12 @@ impl ObjPortApp {
                     });
                 }));
             }
-            Err(error) => {
+            Err(_error) => {
                 self.profile_updating = false;
                 self.rebuild_browser_from_profile(cx);
                 self.set_toast(
                     ToastLevel::Error,
-                    format!("Could not start the connection save worker: {error}"),
+                    tr(self.locale, "connection.error.workerStart"),
                 );
             }
         }
@@ -198,7 +204,10 @@ impl ObjPortApp {
                         tr(self.locale, "action.connectionDeleted"),
                     );
                 }
-                Err(error) => self.set_toast(ToastLevel::Error, error.to_string()),
+                Err(error) => self.set_toast(
+                    ToastLevel::Error,
+                    tr(self.locale, connections_error_key(&error)),
+                ),
             }
             return;
         }
@@ -238,13 +247,16 @@ impl ObjPortApp {
                             }
                             Some((Err(error), _)) => {
                                 this.rebuild_browser_from_profile(cx);
-                                this.set_toast(ToastLevel::Error, error.to_string());
+                                this.set_toast(
+                                    ToastLevel::Error,
+                                    tr(this.locale, connections_error_key(&error)),
+                                );
                             }
                             None => {
                                 this.rebuild_browser_from_profile(cx);
                                 this.set_toast(
                                     ToastLevel::Error,
-                                    "The connection delete worker stopped unexpectedly.",
+                                    tr(this.locale, "connection.error.deleteWorker"),
                                 );
                             }
                         }
@@ -252,12 +264,12 @@ impl ObjPortApp {
                     });
                 }));
             }
-            Err(error) => {
+            Err(_error) => {
                 self.profile_updating = false;
                 self.rebuild_browser_from_profile(cx);
                 self.set_toast(
                     ToastLevel::Error,
-                    format!("Could not start the connection delete worker: {error}"),
+                    tr(self.locale, "connection.error.workerStart"),
                 );
             }
         }
@@ -404,7 +416,10 @@ impl ObjPortApp {
                                         cx,
                                     );
                                 }
-                                Err(error) => this.set_toast(ToastLevel::Error, error.to_string()),
+                                Err(error) => this.set_toast(
+                                    ToastLevel::Error,
+                                    tr(this.locale, browser_error_key(&error)),
+                                ),
                             }
                         }
                         ManualBucketDialogOutcome::Cancelled => {}
@@ -493,7 +508,10 @@ impl ObjPortApp {
                         // rejects a completion from an older profile.
                         this.provider.replace_connection(&saved_connection);
                     }
-                    Some(Err(error)) => this.set_toast(ToastLevel::Error, error.to_string()),
+                    Some(Err(error)) => this.set_toast(
+                        ToastLevel::Error,
+                        tr(this.locale, connections_error_key(&error)),
+                    ),
                     None => this.set_toast(
                         ToastLevel::Warning,
                         tr(this.locale, "toolbar.reason.noWorkspace"),
@@ -573,7 +591,9 @@ impl ConnectionTester for ProviderConnectionTester {
                                 kind: crate::provider::ProviderFailureKind::MissingSecret,
                                 request_id: None,
                                 ec: None,
-                                detail: None,
+                                service_code: None,
+                                host_id: None,
+                                region: None,
                             },
                         ),
                     }
@@ -587,7 +607,9 @@ impl ConnectionTester for ProviderConnectionTester {
                         kind: ConnectionProbeFailureKind::Unavailable,
                         request_id: None,
                         ec: None,
-                        detail: None,
+                        service_code: None,
+                        host_id: None,
+                        region: None,
                     },
                 ));
             })
@@ -602,9 +624,17 @@ fn map_probe(test: crate::provider::ConnectionTest) -> ConnectionProbeResult {
         ConnectionTest::Usable { buckets, truncated } => {
             ConnectionProbeResult::Usable { buckets, truncated }
         }
-        ConnectionTest::RestrictedListAccess { request_id, ec } => {
-            ConnectionProbeResult::RestrictedListAccess { request_id, ec }
-        }
+        ConnectionTest::RestrictedListAccess {
+            request_id,
+            ec,
+            service_code,
+            host_id,
+        } => ConnectionProbeResult::RestrictedListAccess {
+            request_id,
+            ec,
+            service_code,
+            host_id,
+        },
         ConnectionTest::Unusable(failure) => {
             let kind = match failure.kind {
                 ProviderFailureKind::MissingSecret => ConnectionProbeFailureKind::MissingSecret,
@@ -629,8 +659,36 @@ fn map_probe(test: crate::provider::ConnectionTest) -> ConnectionProbeResult {
                 kind,
                 request_id: failure.request_id,
                 ec: failure.ec,
-                detail: failure.detail,
+                service_code: failure.service_code,
+                host_id: failure.host_id,
+                region: failure.region,
             })
         }
+    }
+}
+
+/// Locale key for a connection-profile mutation failure. The typed error
+/// variant selects the message; raw `Display`/adapter text is never shown.
+fn connections_error_key(error: &crate::connections::ConnectionsError) -> &'static str {
+    use crate::connections::ConnectionsError;
+    match error {
+        ConnectionsError::Invalid(_) => "connection.error.generic",
+        ConnectionsError::NotFound(_) => "connection.error.notFound",
+        ConnectionsError::EmptySecret => "connection.error.secret",
+        ConnectionsError::Store(_) => "connection.error.store",
+        ConnectionsError::Credential(_) => "connection.error.credential",
+        ConnectionsError::SaveAndRollback { .. } => "connection.error.rollback",
+    }
+}
+
+/// Locale key for a local bucket-list mutation failure.
+fn browser_error_key(error: &crate::browser_state::BrowserError) -> &'static str {
+    use crate::browser_state::BrowserError;
+    match error {
+        BrowserError::UnknownConnection(_) | BrowserError::UnknownBucket(_) => {
+            "bucket.error.unknownConnection"
+        }
+        BrowserError::DuplicateBucket(_) => "bucket.error.duplicate",
+        BrowserError::InvalidBucket(_) => "bucket.invalid",
     }
 }

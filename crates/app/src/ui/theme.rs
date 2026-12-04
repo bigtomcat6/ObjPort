@@ -159,7 +159,8 @@ pub const RADIUS: f32 = 6.0;
 
 /// Column widths for the object table.
 pub const OBJECT_SIZE_COLUMN: f32 = 84.0;
-pub const OBJECT_CLASS_COLUMN: f32 = 150.0;
+// Keep a full restore status line visible even at the minimum pane width.
+pub const OBJECT_CLASS_COLUMN: f32 = 156.0;
 pub const OBJECT_MODIFIED_COLUMN: f32 = 140.0;
 
 /// The green status dot from the design reference.
