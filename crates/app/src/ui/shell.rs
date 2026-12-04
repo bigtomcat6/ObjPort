@@ -1843,7 +1843,12 @@ impl Render for ObjPortApp {
                 resizable_panel()
                     .size(px(248.0))
                     .size_range(px(180.0)..px(420.0))
-                    .child(div().size_full().min_w_0().child(self.render_tree(cx))),
+                    .child(
+                        div()
+                            .size_full()
+                            .min_w_0()
+                            .child(self.render_tree(window, cx)),
+                    ),
             )
             .child(
                 resizable_panel()
