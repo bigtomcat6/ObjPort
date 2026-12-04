@@ -18,9 +18,14 @@ use crate::ui::theme::{
     hairline, ShellColors, PANEL_HEADER_HEIGHT, RADIUS, RADIUS_SMALL, STATUS_HEIGHT, TAB_HEIGHT,
     TOOLBAR_HEIGHT,
 };
-use crate::ui::widgets::{icon_button, toolbar_button, truncating};
+use crate::ui::widgets::{fit_with_ellipsis, icon_button, toolbar_button, truncating};
 use crate::{tr, Locale};
 use objport_core::browser::BrowseErrorKind;
+
+/// The fixed slot reserved for the provider/region subtitle on a tree row.
+const TREE_SUBTITLE_WIDTH: f32 = 72.0;
+/// The subtitle's rendered font size.
+const TREE_SUBTITLE_TEXT_SIZE: f32 = 11.0;
 
 impl ObjPortApp {
     pub(crate) fn render_header(&mut self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
@@ -331,7 +336,11 @@ impl ObjPortApp {
         None
     }
 
-    pub(crate) fn render_tree(&mut self, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_tree(
+        &mut self,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl IntoElement {
         let colors = self.colors(cx);
         let rows = self.browser.tree_rows();
         let locale = self.locale;
@@ -394,7 +403,7 @@ impl ObjPortApp {
                     })
                     .children(
                         rows.into_iter()
-                            .map(|row| self.render_tree_row(row, colors, weak.clone(), cx)),
+                            .map(|row| self.render_tree_row(row, colors, weak.clone(), window, cx)),
                     ),
             )
     }
@@ -415,6 +424,7 @@ impl ObjPortApp {
         row: TreeRow,
         colors: ShellColors,
         weak: gpui::WeakEntity<ObjPortApp>,
+        window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) -> impl IntoElement {
         let locale = self.locale;
@@ -459,6 +469,27 @@ impl ObjPortApp {
         } else {
             colors.muted
         };
+        // GPUI's container-level `text_ellipsis` clips a nested text node
+        // without painting its suffix. Measure the exact 11 px subtitle string
+        // with the render font up front, so a real U+2026 is part of the text
+        // and is never lost to the row's fixed-width clip.
+        let subtitle = sub_hint.as_deref().map(|sub| {
+            let text_system = window.text_system();
+            let run_style = window.text_style();
+            fit_with_ellipsis(sub, TREE_SUBTITLE_WIDTH, |candidate| {
+                let run = run_style.to_run(candidate.len());
+                f32::from(
+                    text_system
+                        .shape_line(
+                            SharedString::new(candidate.to_owned()),
+                            px(TREE_SUBTITLE_TEXT_SIZE),
+                            &[run],
+                            None,
+                        )
+                        .width,
+                )
+            })
+        });
         let menu_weak = weak.clone();
         let hover_bg = colors.crumb_hover;
         let selected_bg = colors.selection;
@@ -573,16 +604,13 @@ impl ObjPortApp {
                 let sub_hint = sub_hint.clone();
                 let error_text = error_text.clone();
                 move |window, cx| {
-                    let mut lines = vec![name.clone()];
-                    if let Some(sub) = &sub_hint {
-                        lines.push(sub.clone());
-                    }
-                    if let Some(error) = &error_text {
-                        lines.push(error.clone());
-                    }
-                    Tooltip::new(lines.join("\n"))
-                        .max_w(px(420.0))
-                        .build(window, cx)
+                    Tooltip::new(tree_row_tooltip_text(
+                        &name,
+                        sub_hint.as_deref(),
+                        error_text.as_deref(),
+                    ))
+                    .max_w(px(420.0))
+                    .build(window, cx)
                 }
             })
             .when(loading, |this| {
@@ -594,20 +622,25 @@ impl ObjPortApp {
                         .text_color(colors.muted),
                 )
             })
-            .when_some(sub_hint, |this, sub| {
-                // Provider/region sub-labels are secondary. Give the truncating
-                // primitive a definite width so a long label ellipsizes instead
-                // of being clipped; the row tooltip still carries the full text.
+            .when_some(subtitle, |this, sub| {
+                // Provider/region sub-labels are secondary. The fitted string
+                // already carries U+2026 when shortened; keep the fixed slot so
+                // row alignment does not move, with clipping only as a final
+                // guard against sub-pixel rounding. The tooltip keeps the full
+                // subtitle.
                 this.child(
-                    truncating(sub)
+                    div()
                         .flex_none()
-                        .w(px(72.0))
-                        .text_size(px(11.0))
+                        .w(px(TREE_SUBTITLE_WIDTH))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_size(px(TREE_SUBTITLE_TEXT_SIZE))
                         .text_color(if selected {
                             colors.selection_text
                         } else {
                             sub_color
-                        }),
+                        })
+                        .child(sub),
                 )
             });
 
@@ -1241,6 +1274,22 @@ fn node_key(id: &TreeNodeId) -> String {
     }
 }
 
+/// Build the tree-row tooltip from the untruncated row data. The subtitle and
+/// error text are never shortened on screen state; the visible subtitle may
+/// carry a fitted U+2026, but hovering always shows the full provider/region
+/// and any typed diagnostics.
+fn tree_row_tooltip_text(name: &str, sub_hint: Option<&str>, error_text: Option<&str>) -> String {
+    let mut lines = Vec::with_capacity(3);
+    lines.push(name);
+    if let Some(sub) = sub_hint {
+        lines.push(sub);
+    }
+    if let Some(error) = error_text {
+        lines.push(error);
+    }
+    lines.join("\n")
+}
+
 /// Render one tree-row error line. Connection discovery failures use the
 /// account/discovery wording; a bucket/folder listing failure uses listing
 /// wording while keeping the same typed diagnostics and localization.
@@ -1377,9 +1426,14 @@ mod tests {
         };
 
         let zh = discovery_failure_text(Locale::Zh, &failure);
-        assert!(zh.contains("Bucket 发现被拒绝"), "{zh}");
+        assert!(
+            zh.contains("没有列出 Bucket 的权限，请手动添加 Bucket。"),
+            "{zh}"
+        );
         assert!(zh.contains("RequestId"), "{zh}");
         assert!(zh.contains("EC"), "{zh}");
+        assert!(zh.contains("Code：AccessDenied。"), "{zh}");
+        assert!(zh.contains("HostId：host-1。"), "{zh}");
         assert!(
             !zh.to_ascii_lowercase().contains("permission denied"),
             "{zh}"
@@ -1488,5 +1542,22 @@ mod tests {
             None,
             "a bucket/folder row never inherits a connection"
         );
+    }
+
+    #[test]
+    fn fitted_subtitle_keeps_the_full_region_in_the_tooltip() {
+        let region = "ap-southeast-1";
+        let mut width = |candidate: &str| candidate.chars().count() as f32 * 6.0;
+
+        let fitted = fit_with_ellipsis(region, TREE_SUBTITLE_WIDTH, &mut width);
+        assert!(fitted.ends_with('\u{2026}'), "{fitted}");
+        assert!(width(&fitted) <= TREE_SUBTITLE_WIDTH, "{fitted}");
+
+        // The visible slot is shortened, but the render-facing tooltip helper
+        // is built from the original subtitle so the full region stays
+        // available on hover.
+        let tooltip = tree_row_tooltip_text("photo-archive", Some(region), None);
+        assert!(tooltip.contains(region), "{tooltip}");
+        assert!(!tooltip.contains('\u{2026}'), "{tooltip}");
     }
 }

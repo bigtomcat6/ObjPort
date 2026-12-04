@@ -122,6 +122,49 @@ pub fn truncating(text: impl Into<SharedString>) -> Div {
         .child(text.into())
 }
 
+/// Fit a one-line label into `max_width` using measured rendered widths.
+///
+/// The caller supplies `measure`, which must return the width of the exact
+/// candidate string in the font and size that will be rendered, including the
+/// U+2026 HORIZONTAL ELLIPSIS appended here. Text that fits is returned
+/// unchanged. Otherwise the longest prefix that leaves room for the ellipsis is
+/// kept and the ellipsis becomes part of the returned string, so the rendered
+/// text always carries a visible truncation glyph instead of relying on a
+/// container clip.
+///
+/// Prefixes are taken at Unicode scalar-value boundaries, so a returned string
+/// is always valid UTF-8 and never splits a code point. Widths are never
+/// inferred from the character count: a caller that measures real glyph widths
+/// therefore handles CJK and Latin text correctly.
+pub(crate) fn fit_with_ellipsis(
+    text: &str,
+    max_width: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> String {
+    const ELLIPSIS: char = '\u{2026}';
+
+    if text.is_empty() || measure(text) <= max_width {
+        return text.to_owned();
+    }
+
+    let mut best = None;
+    for (index, character) in text.char_indices() {
+        let end = index + character.len_utf8();
+        let mut candidate = String::with_capacity(end + ELLIPSIS.len_utf8());
+        candidate.push_str(&text[..end]);
+        candidate.push(ELLIPSIS);
+        if measure(&candidate) <= max_width {
+            best = Some(candidate);
+        } else {
+            break;
+        }
+    }
+
+    // Even a lone ellipsis may not fit in a pathologically narrow slot. Render
+    // it anyway: a visibly clipped ellipsis is still an honest truncation cue.
+    best.unwrap_or_else(|| ELLIPSIS.to_string())
+}
+
 /// A two-column key/value row for the inspector.
 pub fn kv_row(
     label: impl Into<SharedString>,
@@ -222,4 +265,60 @@ pub fn action_button(
                 .text_color(if enabled { colors.text } else { colors.muted }),
         )
         .child(truncating(label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measured_widths(latin: f32, cjk: f32, ellipsis: f32) -> impl Fn(&str) -> f32 {
+        move |candidate| {
+            candidate
+                .chars()
+                .map(|character| match character {
+                    '\u{2026}' => ellipsis,
+                    character if (character as u32) >= 0x2e80 => cjk,
+                    _ => latin,
+                })
+                .sum()
+        }
+    }
+
+    #[test]
+    fn fitting_text_that_fits_keeps_the_full_label() {
+        let measure = measured_widths(7.0, 14.0, 7.0);
+        assert_eq!(
+            fit_with_ellipsis("ap-southeast-1", 200.0, measure),
+            "ap-southeast-1"
+        );
+    }
+
+    #[test]
+    fn fitting_uses_measured_widths_instead_of_character_counts() {
+        let mut measure = measured_widths(6.0, 12.0, 6.0);
+
+        // Five Latin glyphs plus the ellipsis fit in 36 px.
+        let latin = fit_with_ellipsis("ap-southeast-1", 36.0, &mut measure);
+        assert_eq!(latin, "ap-so\u{2026}");
+
+        // Each CJK glyph is twice as wide, so only two fit. A character-count
+        // cut would emit too many glyphs here.
+        let cjk = fit_with_ellipsis("华南地域", 36.0, &mut measure);
+        assert_eq!(cjk, "华南\u{2026}");
+
+        assert!(measure(&latin) <= 36.0);
+        assert!(measure(&cjk) <= 36.0);
+    }
+
+    #[test]
+    fn fitting_stays_on_utf8_boundaries_and_always_renders_the_ellipsis() {
+        let mut measure = measured_widths(6.0, 12.0, 6.0);
+        let fitted = fit_with_ellipsis("é中🙂x", 20.0, &mut measure);
+        assert_eq!(fitted, "é\u{2026}");
+
+        // An impossibly narrow slot still shows the truncation glyph rather
+        // than silently clipping the label.
+        assert_eq!(fit_with_ellipsis("abc", 0.0, &mut measure), "\u{2026}");
+        assert_eq!(fit_with_ellipsis("", 0.0, &mut measure), "");
+    }
 }
