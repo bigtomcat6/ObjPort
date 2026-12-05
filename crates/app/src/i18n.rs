@@ -418,6 +418,36 @@ mod tests {
     }
 
     #[test]
+    fn upload_skip_review_keys_translate_in_both_locales() {
+        for key in [
+            "panel.jobSkippedRemoteExisting",
+            "panel.pendingSkipReview",
+            "panel.skipReviewKey",
+            "panel.skipReviewLocalPath",
+            "panel.skipReviewLocalSize",
+            "panel.skipReviewRemoteSize",
+            "panel.skipReviewClass",
+            "panel.skipReviewLastModified",
+            "panel.skipReviewUnknown",
+            "panel.skipReviewConfirm",
+            "panel.skipReviewSelectAll",
+            "panel.skipReviewConfirmSelected",
+            "panel.uploadBatchRemoteSkips",
+            "panel.skipReviewIntro",
+            "upload.duplicateScopeNote",
+        ] {
+            for locale in [Locale::En, Locale::Zh] {
+                assert_ne!(
+                    tr(locale, key),
+                    MISSING_TRANSLATION,
+                    "{key} must exist for {locale:?}"
+                );
+            }
+        }
+        assert!(contains_cjk(tr(Locale::Zh, "panel.skipReviewConfirm")));
+    }
+
+    #[test]
     fn missing_key_is_visible_and_not_empty() {
         assert_eq!(tr(Locale::En, "no.such.key"), MISSING_TRANSLATION);
         assert_eq!(tr(Locale::Zh, "no.such.key"), MISSING_TRANSLATION);

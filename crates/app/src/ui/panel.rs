@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Collapsible transfers and logs panel.
 
-use gpui::{div, prelude::*, px, Window};
-use gpui_component::{h_flex, v_flex};
+use gpui::{div, prelude::*, px, SharedString, Window};
+use gpui_component::{button::Button, checkbox::Checkbox, h_flex, v_flex, Disableable};
 
-use crate::ui::shell::{ObjPortApp, PanelTab, ToastLevel};
+use crate::ui::shell::{JobRowPhase, ObjPortApp, PanelTab, ToastLevel};
 use crate::ui::strings::bytes;
 use crate::ui::theme::{hairline, ShellColors, RADIUS_SMALL};
 use crate::ui::widgets::{panel_tab, progress_bar};
@@ -22,8 +22,12 @@ impl ObjPortApp {
         let transfer_count = transfers
             .iter()
             .filter(|row| {
-                row.phase != crate::ui::shell::JobRowPhase::Completed
-                    && row.phase != crate::ui::shell::JobRowPhase::Skipped
+                !matches!(
+                    row.phase,
+                    JobRowPhase::Completed
+                        | JobRowPhase::Skipped
+                        | JobRowPhase::SkippedRemoteExisting
+                )
             })
             .count();
         let open = self.panel.open;
@@ -170,13 +174,149 @@ impl ObjPortApp {
                         .border_t(hairline())
                         .border_color(colors.border)
                         .when(tab == PanelTab::Transfers, |this| {
-                            this.child(self.render_transfer_table(transfers, colors, locale, weak))
+                            this.child(self.render_skip_review(colors, locale, cx))
+                                .child(self.render_transfer_table(transfers, colors, locale, weak))
                         })
                         .when(tab == PanelTab::Logs, |this| {
                             this.child(render_log_view(logs, colors))
                         }),
                 )
             })
+    }
+
+    /// Transient pending review for uploads skipped because the remote key
+    /// already exists. Only "Confirm Skip" is offered: there is no overwrite.
+    /// Confirming removes the review row; it never changes queue statistics.
+    fn render_skip_review(
+        &mut self,
+        colors: ShellColors,
+        locale: Locale,
+        cx: &mut gpui::Context<ObjPortApp>,
+    ) -> impl IntoElement {
+        let reviews = self.skip_reviews.rows().to_vec();
+        let mut section = v_flex()
+            .id("skip-review")
+            .flex_none()
+            .max_h(px(92.0))
+            .overflow_y_scroll()
+            .border_b(hairline())
+            .border_color(colors.border)
+            .px(px(12.0))
+            .py(px(4.0))
+            .gap(px(2.0));
+        if self.skip_reviews.is_empty() {
+            return section;
+        }
+        section = section.child(
+            h_flex()
+                .gap(px(8.0))
+                .items_center()
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(11.0))
+                        .text_color(colors.muted)
+                        .child(format!(
+                            "{} · {}",
+                            crate::ui::dialogs::state::fill(
+                                tr(locale, "panel.pendingSkipReview"),
+                                &[("count", self.skip_reviews.len().to_string())],
+                            ),
+                            tr(locale, "panel.skipReviewIntro"),
+                        )),
+                )
+                .child(
+                    Button::new("skip-review-select-all")
+                        .label(tr(locale, "panel.skipReviewSelectAll"))
+                        .on_click(cx.listener(|this: &mut ObjPortApp, _, _, cx| {
+                            this.skip_reviews.select_all();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("skip-review-confirm-selected")
+                        .label(tr(locale, "panel.skipReviewConfirmSelected"))
+                        .disabled(!self.skip_reviews.has_selection())
+                        .on_click(cx.listener(|this: &mut ObjPortApp, _, _, cx| {
+                            this.skip_reviews.confirm_selected();
+                            cx.notify();
+                        })),
+                ),
+        );
+        for review in reviews {
+            let slot = review.slot;
+            let job = review.job;
+            let selected = self.skip_reviews.is_selected((slot, job));
+            let remote_size = review
+                .remote
+                .size
+                .map(bytes)
+                .unwrap_or_else(|| unknown(locale).to_owned());
+            let remote_class = review
+                .remote
+                .storage_class
+                .map(|class| crate::ui::dialogs::common::class_label(locale, class).to_owned())
+                .unwrap_or_else(|| unknown(locale).to_owned());
+            let remote_modified = review
+                .remote
+                .last_modified
+                .clone()
+                .unwrap_or_else(|| unknown(locale).to_owned());
+            let local_path = review
+                .local_path
+                .clone()
+                .unwrap_or_else(|| unknown(locale).to_owned());
+            let key = review.key.clone();
+            section = section.child(
+                v_flex()
+                    .id(SharedString::from(format!("skip-review-row-{slot}-{}", job.0)))
+                    .gap(px(1.0))
+                    .text_size(px(11.0))
+                    .child(
+                        h_flex()
+                            .gap(px(8.0))
+                            .items_center()
+                            .child(
+                                Checkbox::new("skip-review-select")
+                                    .checked(selected)
+                                    .on_click(cx.listener(move |this, checked: &bool, _, cx| {
+                                        this.skip_reviews.set_selected((slot, job), *checked);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_color(colors.text)
+                                    .child(format!("{}: {key}", tr(locale, "panel.skipReviewKey"))),
+                            )
+                            .child(
+                                Button::new("skip-review-confirm")
+                                .label(tr(locale, "panel.skipReviewConfirm"))
+                                .on_click(cx.listener(move |this: &mut ObjPortApp, _, _, cx| {
+                                    this.confirm_skip_review(slot, job);
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(colors.muted)
+                            .child(format!(
+                                "{}: {local_path} · {}: {} · {}: {remote_size} · {}: {remote_class} · {}: {remote_modified}",
+                                tr(locale, "panel.skipReviewLocalPath"),
+                                tr(locale, "panel.skipReviewLocalSize"),
+                                bytes(review.local_size),
+                                tr(locale, "panel.skipReviewRemoteSize"),
+                                tr(locale, "panel.skipReviewClass"),
+                                tr(locale, "panel.skipReviewLastModified"),
+                            )),
+                    ),
+            );
+        }
+        section
     }
 
     fn render_transfer_table(
@@ -191,6 +331,27 @@ impl ObjPortApp {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .children(
+                self.upload_batch_skips
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .map(|(index, batch)| {
+                        div()
+                            .px(px(12.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .text_color(colors.text)
+                            .child(crate::ui::dialogs::state::fill(
+                                tr(locale, "panel.uploadBatchRemoteSkips"),
+                                &[
+                                    ("batch", (index + 1).to_string()),
+                                    ("skipped", batch.skipped.to_string()),
+                                    ("total", batch.total.to_string()),
+                                ],
+                            ))
+                    }),
+            )
             .child(
                 h_flex()
                     .h(px(24.0))
@@ -347,6 +508,10 @@ fn render_log_view(
         }))
 }
 
+fn unknown(locale: Locale) -> &'static str {
+    tr(locale, "panel.skipReviewUnknown")
+}
+
 fn job_phase_display(
     phase: crate::ui::shell::JobRowPhase,
     message: &str,
@@ -366,6 +531,7 @@ fn job_phase_display(
         Phase::Paused => tr(locale, "panel.jobPaused"),
         Phase::Completed => tr(locale, "panel.jobCompleted"),
         Phase::Skipped => tr(locale, "panel.jobSkipped"),
+        Phase::SkippedRemoteExisting => tr(locale, "panel.jobSkippedRemoteExisting"),
         Phase::Failed => tr(locale, "panel.jobFailed"),
         Phase::Conflict => tr(locale, "panel.jobConflict"),
         Phase::Attention => tr(locale, "panel.jobAttention"),

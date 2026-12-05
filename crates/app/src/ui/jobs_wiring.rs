@@ -21,7 +21,9 @@ use crate::ui::dialogs::{
     ChangeClassDialogRequest, DownloadDialogOutcome, DownloadDialogRequest, UploadDialogOutcome,
     UploadDialogRequest, UploadTarget,
 };
-use crate::ui::shell::{JobRow, JobRowPhase, ObjPortApp, PendingModal, ToastLevel};
+use crate::ui::shell::{
+    JobRow, JobRowPhase, ObjPortApp, PendingModal, ToastLevel, UploadBatchSkips,
+};
 
 impl ObjPortApp {
     /// The queue for the active bucket, created on demand. A queue is
@@ -124,13 +126,31 @@ impl ObjPortApp {
 
     fn apply_job_event(&mut self, slot: usize, event: JobEvent) {
         match event {
-            JobEvent::JobAdded(snapshot)
-            | JobEvent::JobUpdated(snapshot)
-            | JobEvent::JobFinished(snapshot) => {
+            JobEvent::JobAdded(snapshot) | JobEvent::JobUpdated(snapshot) => {
+                self.replace_job_row(slot, snapshot);
+            }
+            JobEvent::JobFinished(snapshot) => {
+                if snapshot.phase == JobPhase::SkippedRemoteExisting {
+                    for batch in &mut self.upload_batch_skips {
+                        batch.record_skip(slot, snapshot.id);
+                    }
+                }
                 self.replace_job_row(slot, snapshot);
             }
             JobEvent::JobRemoved(id) => {
                 self.job_rows.retain(|row| row.id != (slot, id.0));
+            }
+            JobEvent::RemoteExistingReview(review) => {
+                // Transient only; `push` dedupes by (slot, job) so a repeated
+                // event for the same skipped job cannot duplicate the row.
+                self.skip_reviews.push(crate::ui::shell::SkipReviewRow {
+                    slot,
+                    job: review.job,
+                    key: review.key,
+                    local_path: review.local_path,
+                    local_size: review.local_size,
+                    remote: review.remote,
+                });
             }
             JobEvent::QueueChanged(snapshot) => {
                 self.job_queues[slot].speed_bps = snapshot.speed_bps
@@ -273,6 +293,16 @@ impl ObjPortApp {
         };
         match queue.enqueue_upload(batch) {
             Ok(submission) => {
+                if !submission.job_ids.is_empty() {
+                    if let Some(slot) = self
+                        .job_queues
+                        .iter()
+                        .position(|slot| Arc::ptr_eq(&slot.queue, &queue))
+                    {
+                        self.upload_batch_skips
+                            .push(UploadBatchSkips::new(slot, &submission.job_ids));
+                    }
+                }
                 self.set_toast(
                     ToastLevel::Info,
                     format!(
@@ -627,6 +657,12 @@ impl ObjPortApp {
         }
         cx.notify();
     }
+
+    /// Acknowledge one transient skip review row. This never changes queue
+    /// statistics and never contacts storage: the upload was already skipped.
+    pub(crate) fn confirm_skip_review(&mut self, slot: usize, job: crate::jobs::JobId) {
+        let _ = self.skip_reviews.confirm(slot, job);
+    }
 }
 
 fn job_phase(phase: JobPhase) -> JobRowPhase {
@@ -642,6 +678,7 @@ fn job_phase(phase: JobPhase) -> JobRowPhase {
         JobPhase::Paused => Row::Paused,
         JobPhase::Completed => Row::Completed,
         JobPhase::Skipped => Row::Skipped,
+        JobPhase::SkippedRemoteExisting => Row::SkippedRemoteExisting,
         JobPhase::Failed => Row::Failed,
         JobPhase::Conflict => Row::Conflict,
         JobPhase::NeedsAttention => Row::Attention,

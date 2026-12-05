@@ -155,6 +155,7 @@ fn request_and_response_types_are_constructible_without_provider_types() {
         sha256: Some(metadata.sha256.clone()),
         crc64_xz: Some(Checksum::crc64_xz(b"data")),
         attempt_token: Some(metadata.attempt_token.clone()),
+        last_modified: None,
     };
     let _ = UploadedPart {
         number: 1,

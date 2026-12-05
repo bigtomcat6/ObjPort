@@ -2,7 +2,10 @@ mod support;
 
 use std::time::Duration;
 
-use objport_core::{Checksum, ErrorKind, ObjectStatus, StorageClass, TransitionReason};
+use objport_core::engine::{UploadMode, UploadOptions};
+use objport_core::{
+    AttemptStatus, Checksum, Error, ErrorKind, ObjectStatus, StorageClass, TransitionReason,
+};
 use support::{pattern, Harness};
 
 fn multi_part_harness(files: &[(&str, &[u8])]) -> Harness {
@@ -568,7 +571,7 @@ async fn manifest_is_durable_and_process_locked() {
 }
 
 #[tokio::test]
-async fn pre_existing_foreign_object_blocks_init_and_is_not_modified() {
+async fn pre_existing_foreign_object_is_skipped_not_failed_and_not_modified() {
     let bytes = pattern(4096);
     let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
         config.retry_base_delay = Duration::from_millis(1);
@@ -582,13 +585,201 @@ async fn pre_existing_foreign_object_blocks_init_and_is_not_modified() {
     );
 
     let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Manifest);
+    let Error::SkippedRemoteExisting { details, .. } = error else {
+        panic!("expected remote collision, got {error}");
+    };
+    assert_eq!(details.size, Some(7));
+    assert_eq!(details.storage_class, Some(StorageClass::Standard));
+    assert_eq!(
+        details.last_modified.as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
     assert_eq!(harness.fake.counts().initiate, 0);
     assert_eq!(harness.fake.counts().complete, 0);
     assert_eq!(
         harness.fake.object(keys[0].as_str()).unwrap().data,
         b"foreign".to_vec()
     );
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(
+        snapshot.status,
+        ObjectStatus::SkippedRemoteExisting,
+        "a pre-existing foreign object is a terminal skip, never Failed and never Verified"
+    );
+    assert_ne!(snapshot.status, ObjectStatus::Failed);
+
+    // A repeated attempt does a fresh HEAD and skips again while the foreign
+    // object is still present; it must not write or claim it.
+    let again = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::SkippedRemoteExisting);
+    assert_eq!(harness.fake.counts().initiate, 0);
+    assert_eq!(harness.fake.counts().complete, 0);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().data,
+        b"foreign".to_vec()
+    );
+
+    // Once the remote key is gone, a fresh attempt uploads and verifies.
+    harness.fake.remove_object(keys[0].as_str());
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().initiate, 1);
+    assert_eq!(harness.fake.counts().complete, 1);
+    assert_eq!(harness.fake.object(keys[0].as_str()).unwrap().data, bytes);
+}
+
+#[tokio::test]
+async fn complete_file_already_exists_is_skipped_and_repeated_attempt_heads_first() {
+    let bytes = pattern(300 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, _| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 1;
+        config.max_buffer_bytes = 2 * 1024 * 1024;
+        config.retry_base_delay = Duration::from_millis(1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    // The pre-Complete HEAD sees a missing key, then a foreign writer creates
+    // it; Complete then gets the explicit FileAlreadyExists answer.
+    let fake = harness.fake.clone();
+    let key = keys[0].clone();
+    let foreign_bytes = pattern(2048);
+    let injected = foreign_bytes.clone();
+    *harness.fake.on_missing_head.lock().unwrap() = Some(Box::new(move || {
+        fake.inject_completed_object(&key, "foreign-attempt", &injected, StorageClass::Standard);
+    }));
+
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    let Error::SkippedRemoteExisting { details, .. } = error else {
+        panic!("expected remote collision, got {error}");
+    };
+    assert_eq!(details.size, Some(2048));
+    assert_eq!(details.storage_class, Some(StorageClass::Standard));
+    assert_eq!(
+        details.last_modified.as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+    assert_eq!(harness.fake.counts().complete, 1);
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::SkippedRemoteExisting);
+    assert_ne!(snapshot.status, ObjectStatus::Failed);
+    assert_ne!(snapshot.status, ObjectStatus::Verified);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().data,
+        foreign_bytes
+    );
+    // The rejected completion is not left in an unresolved CompleteUncertain
+    // state; the object is a terminal skip with the foreign object untouched.
+    let token = snapshot.attempt_token.clone().unwrap();
+
+    // Repeated upload while the foreign object exists: skip again, no write.
+    let again = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(again.kind(), ErrorKind::SkippedRemoteExisting);
+    let counts = harness.fake.counts();
+    assert_eq!(counts.complete, 1);
+    assert_eq!(counts.initiate, 1);
+    assert_eq!(counts.abort, 0);
+    assert_eq!(counts.part_uploads.values().sum::<usize>(), 3);
+
+    // Remove it: a fresh attempt re-uploads instead of claiming the old
+    // rejected completion. The rejected multipart upload is cleaned up, while
+    // its part receipts stay in the manifest as history.
+    harness.fake.remove_object(keys[0].as_str());
+    let report = harness
+        .engine
+        .upload_key_with_options(
+            &keys[0],
+            UploadOptions::new(UploadMode::DirectTarget(StorageClass::Ia)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().initiate, 2);
+    assert_eq!(harness.fake.counts().abort, 1);
+    assert_eq!(harness.fake.counts().complete, 2);
+    assert_eq!(harness.fake.object(keys[0].as_str()).unwrap().data, bytes);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().class,
+        StorageClass::Ia
+    );
+    assert_ne!(
+        harness
+            .engine
+            .snapshot_key(&keys[0])
+            .unwrap()
+            .unwrap()
+            .attempt_token,
+        Some(token)
+    );
+}
+
+#[tokio::test]
+async fn complete_collision_is_durable_before_bounded_metadata_head() {
+    let harness = Harness::new(&[("a.NEF", b"local bytes")]);
+    let key = harness.scan(&["nef"], "library/raw").remove(0);
+    let fake = harness.fake.clone();
+    let collision_key = key.clone();
+    *harness.fake.on_missing_head.lock().unwrap() = Some(Box::new(move || {
+        fake.inject_completed_object(&collision_key, "foreign", b"foreign", StorageClass::Ia);
+    }));
+    let (entered, head_started) = tokio::sync::oneshot::channel();
+    *harness.fake.stall_present_head.lock().unwrap() = Some(entered);
+    let mut upload = std::pin::pin!(harness.engine.upload_key(&key));
+    tokio::select! {
+        result = &mut upload => panic!("returned before the metadata HEAD: {result:?}"),
+        started = head_started => started.unwrap(),
+    }
+
+    // An independent connection must observe the committed skip and receipts
+    // while the writer holds the manifest lock and is still waiting on HEAD.
+    let db = rusqlite::Connection::open_with_flags(
+        harness.temp.path().join("manifest.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (status, attempt, upload_id): (String, String, Option<String>) = db
+        .query_row(
+            "SELECT objects.status, attempts.status, attempts.upload_id
+         FROM objects JOIN attempts ON attempt_token = token WHERE objects.key = ?1",
+            [key.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(status, ObjectStatus::SkippedRemoteExisting.as_str());
+    assert_eq!(attempt, AttemptStatus::ReadyToComplete.as_str());
+    assert!(upload_id.is_some());
+    assert_eq!(
+        harness
+            .engine
+            .snapshot_key(&key)
+            .unwrap()
+            .unwrap()
+            .parts_uploaded,
+        1
+    );
+
+    let error = tokio::time::timeout(Duration::from_secs(5), &mut upload)
+        .await
+        .expect("a stalled metadata HEAD must not hold up the skip")
+        .unwrap_err();
+    let Error::SkippedRemoteExisting { details, .. } = error else {
+        panic!("expected remote collision, got {error}");
+    };
+    assert_eq!(details.size, None);
+    assert_eq!(details.storage_class, None);
+    assert_eq!(details.last_modified, None);
+    assert_eq!(harness.fake.counts().head, 2);
+}
+
+#[tokio::test]
+async fn old_failed_record_fresh_heads_and_skips_instead_of_failing() {
+    let bytes = pattern(1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.retry_base_delay = Duration::from_millis(1);
+        fake.omit_part_checksum_for = Some(1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Integrity);
     assert_eq!(
         harness
             .engine
@@ -597,6 +788,36 @@ async fn pre_existing_foreign_object_blocks_init_and_is_not_modified() {
             .unwrap()
             .status,
         ObjectStatus::Failed
+    );
+
+    // A foreign object appears while the row is Failed. An explicit restart
+    // adopts the local identity; the next upload's fresh HEAD must skip, not
+    // fail and not write anything.
+    harness.fake.inject_completed_object(
+        &keys[0],
+        "foreign-after-failed",
+        b"foreign",
+        StorageClass::Standard,
+    );
+    assert!(harness.engine.restart_key(&keys[0]).await.unwrap());
+    harness
+        .fake
+        .configure(|fake| fake.omit_part_checksum_for = None);
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::SkippedRemoteExisting);
+    assert_eq!(
+        harness
+            .engine
+            .snapshot_key(&keys[0])
+            .unwrap()
+            .unwrap()
+            .status,
+        ObjectStatus::SkippedRemoteExisting
+    );
+    assert_eq!(harness.fake.counts().initiate, 1);
+    assert_eq!(
+        harness.fake.object(keys[0].as_str()).unwrap().data,
+        b"foreign".to_vec()
     );
 }
 

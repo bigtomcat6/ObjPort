@@ -26,6 +26,11 @@ pub enum ObjectStatus {
     TransitionNotEligible,
     Failed,
     Aborted,
+    /// An upload was skipped because the remote key already exists with a
+    /// different identity than this attempt. No bytes were written and nothing
+    /// was claimed. A repeated attempt fresh-HEADs before deciding to skip
+    /// again or upload.
+    SkippedRemoteExisting,
 }
 
 impl ObjectStatus {
@@ -42,6 +47,7 @@ impl ObjectStatus {
             Self::TransitionNotEligible => "transition_not_eligible",
             Self::Failed => "failed",
             Self::Aborted => "aborted",
+            Self::SkippedRemoteExisting => "skipped_remote_existing",
         }
     }
 
@@ -62,6 +68,7 @@ impl ObjectStatus {
             "transition_not_eligible" => Self::TransitionNotEligible,
             "failed" => Self::Failed,
             "aborted" => Self::Aborted,
+            "skipped_remote_existing" => Self::SkippedRemoteExisting,
             other => return Err(Error::Manifest(format!("unknown object status {other:?}"))),
         })
     }
@@ -668,6 +675,47 @@ impl Manifest {
         self.set_object_state(scope, key, ObjectStatus::Paused, None)
     }
 
+    /// Record a terminal "skipped because the remote key already exists" row.
+    ///
+    /// This is deliberately not `Failed` and not `Verified`: nothing was
+    /// written and no ownership is claimed. When a `rejected_token` is given,
+    /// the durable attempt is moved from `CompleteUncertain` back to
+    /// `ReadyToComplete` in the same transaction, because an explicit
+    /// `FileAlreadyExists` answer proves the completion was not applied. That
+    /// keeps the multipart upload abortable without losing part
+    /// receipts.
+    pub(crate) fn mark_skipped_remote_existing(
+        &self,
+        scope: &str,
+        key: &ObjectKey,
+        rejected_token: Option<&str>,
+        message: &str,
+    ) -> Result<()> {
+        let mut conn = self.connection()?;
+        let tx = conn.transaction()?;
+        let now = now_millis()?;
+        if let Some(token) = rejected_token {
+            tx.execute(
+                "UPDATE attempts SET status = ?2, updated_at_ms = ?3
+                 WHERE token = ?1 AND status = 'complete_uncertain'",
+                params![token, AttemptStatus::ReadyToComplete.as_str(), now],
+            )?;
+        }
+        tx.execute(
+            "UPDATE objects SET status = ?3, last_error = ?4, updated_at_ms = ?5
+             WHERE scope = ?1 AND key = ?2",
+            params![
+                scope,
+                key.as_str(),
+                ObjectStatus::SkippedRemoteExisting.as_str(),
+                message,
+                now
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub(crate) fn mark_failed(&self, scope: &str, key: &ObjectKey, message: &str) -> Result<()> {
         let conn = self.connection()?;
         let now = now_millis()?;
@@ -953,11 +1001,11 @@ impl Manifest {
         Ok(())
     }
 
-    /// Explicit user restart of a failed or aborted object. The old attempt and
-    /// its part plan stay in the manifest as history; the object drops its
-    /// attempt token so the next upload starts fresh. An explicit restart may
-    /// adopt the current local source fingerprint, but only for failed/aborted
-    /// rows that are not ambiguous.
+    /// Explicit user restart of a failed, aborted, or skipped-remote-existing
+    /// object. The old attempt and its part plan stay in the manifest as
+    /// history; the object drops its attempt token so the next upload starts
+    /// fresh. An explicit restart may adopt the current local source
+    /// fingerprint, but only for those terminal rows that are not ambiguous.
     pub(crate) fn restart_object(
         &self,
         scope: &str,
@@ -975,7 +1023,7 @@ impl Manifest {
                 etag = NULL, version_id = NULL, crc_after_copy = NULL,
                 transition_class = NULL, transition_reason = NULL, last_error = NULL,
                 updated_at_ms = ?7
-            WHERE scope = ?1 AND key = ?2 AND status IN ('failed', 'aborted')
+            WHERE scope = ?1 AND key = ?2 AND status IN ('failed', 'aborted', 'skipped_remote_existing')
             "#,
             params![
                 scope,

@@ -58,6 +58,10 @@ billing validation.
   visible reason. The preserved-copy path is exercised by loopback tests only;
   no live OSS request has been made.
 - Direct-to-class and existing-lifecycle-rule upload modes.
+- The remote-existing skip review: the upload dialog's scoped Skip/Rename
+  wording, the transient transfer-panel pending review, and the fresh-HEAD
+  re-upload behavior are exercised by fake-storage tests only; no live OSS
+  request has been made.
 - The multi-connection local settings format and its versioned reset/fallback
   behavior.
 
@@ -156,12 +160,19 @@ reconciled with `HEAD` against local size, metadata, SHA-256, and CRC64/XZ
 records. `ETag` is not a content MD5, and a missing CRC64 is not a pass.
 
 **Same name, no overwrite.** Uploads never silently overwrite an existing key.
-A same-name object is shown as a conflict and is skipped or auto-renamed with a
-unique key; it is not replaced. Multipart completion sends
+A remote object with the same key is skipped: no bytes are written, and the key
+is listed in the Transfers panel as a pending skip review with its full key,
+local path and size, and best-effort remote HEAD size, class, and last-modified
+time (each remote field is shown as unknown when the adapter cannot report it).
+The upload selection's Skip/Rename choice applies only to files in that
+selection which resolve to the same object key; it never decides what happens
+to an existing remote object. Multipart completion still sends
 `x-oss-forbid-overwrite: true`, and a 409 `FileAlreadyExists` response is a
-conflict, not success. The create-only guarantee is valid only for a bucket
-that has never enabled versioning. The only same-key replacement is an
-explicitly confirmed class-changing copy, described below.
+terminal skip, not success and not a durable failure. The skipped row is not
+recorded as Failed; a repeated upload does a fresh HEAD, skips again while the
+remote key exists, and uploads only if it is missing. The create-only guarantee
+is valid only for a bucket that has never enabled versioning. The only same-key
+replacement is an explicitly confirmed class-changing copy, described below.
 
 **Never-versioned uploads and class conversion.** Before an upload or a
 class-changing copy, ObjPort requires `GetBucketVersioning` to show no
@@ -412,8 +423,13 @@ Archive region list. This README does not pin regions or live prices.
 - **Never-versioned uploads and class conversion:** a bucket that has ever
   enabled versioning is refused for uploads and class-changing copies. Delete
   is a current-key operation and does not require `oss:GetBucketVersioning`.
-- **No overwrite:** a same-name object is a conflict, skipped or auto-renamed;
-  multipart completion remains create-only with `x-oss-forbid-overwrite`.
+- **No overwrite:** a remote object with the same key is skipped without
+  writing, listed as a transient transfer-panel review (never persisted), and
+  never replaced; the selected Skip/Rename policy only handles duplicate keys
+  inside the local selection. Multipart completion remains create-only with
+  `x-oss-forbid-overwrite`, and a 409 `FileAlreadyExists` is a terminal skip,
+  not success and not a durable Failed row. A repeated upload does a fresh
+  HEAD: skip again if the remote key exists, upload if it is missing.
 - **Verified automatic, confirmed manual:** automatic archiving applies only to
   objects this app uploaded and verified and uses the engine's guarded
   transition. Manual restore, download, and delete apply only to an explicit

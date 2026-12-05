@@ -21,14 +21,15 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use objport_core::engine::{UploadMode, UploadOptions};
+use objport_core::engine::{is_legacy_collision_failure, UploadMode, UploadOptions};
 use objport_core::{
     AmbiguousStage, Error as CoreError, ErrorKind, Event as CoreEvent, ObjectKey, ObjectStatus,
     SelectedFile, TransitionOutcome, UploadReport,
 };
 
 use crate::jobs::queue::{
-    update_bytes, JobFailure, JobId, JobPhase, SharedState, UploadLifecycle, UploadSpec,
+    update_bytes, JobEvent, JobFailure, JobId, JobPhase, RemoteExistingReview, SharedState,
+    UploadLifecycle, UploadSpec,
 };
 
 pub(crate) async fn run_upload(
@@ -84,12 +85,26 @@ pub(crate) async fn run_upload(
         job.message = format!("Durable status: {}", snapshot.status.as_str());
     });
     match snapshot.status {
+        ObjectStatus::Failed
+            if snapshot
+                .last_error
+                .as_deref()
+                .is_some_and(|message| is_legacy_collision_failure(&key, message)) =>
+        {
+            // Core must HEAD before touching the legacy tracked attempt.
+        }
         ObjectStatus::Failed | ObjectStatus::Aborted => {
             engine.restart_key(&key).await.map_err(|error| {
                 JobFailure::failed(format!(
                     "Could not restart the failed durable attempt: {error}"
                 ))
             })?;
+        }
+        ObjectStatus::SkippedRemoteExisting => {
+            // The engine does a fresh HEAD on the next upload: present means
+            // skip again, missing means it restarts the rejected attempt. Do
+            // not restart here, so a still-present remote key is never claimed
+            // or overwritten.
         }
         ObjectStatus::CompleteUncertain => {
             let reconciled = match spec.lifecycle {
@@ -189,11 +204,43 @@ pub(crate) async fn run_upload(
     }
 
     let options = upload_options(spec.lifecycle);
+    let local_path = spec
+        .entry
+        .source_path
+        .as_ref()
+        .unwrap_or(&snapshot.source_path)
+        .display()
+        .to_string();
+    // Report the file's actual current size, not a stale durable fingerprint:
+    // a shrunk source must not show its old larger size. The core plan reads
+    // the same current metadata when it restarts or begins an attempt.
+    let local_size = std::fs::metadata(
+        spec.entry
+            .source_path
+            .as_ref()
+            .unwrap_or(&snapshot.source_path),
+    )
+    .map(|metadata| metadata.len())
+    .unwrap_or(snapshot.fingerprint.size);
     let listener = start_event_listener(state.clone(), engine.clone(), id, key.clone());
     let result = engine.upload_key_with_options(&key, options).await;
     listener.abort();
     match result {
         Ok(report) => finish_report(state, id, &key, report),
+        Err(CoreError::SkippedRemoteExisting { message, details }) => {
+            // The core HEAD that detected the collision supplies the remote
+            // fields; the app never re-HEADs this key. Unknown fields stay
+            // unknown and never change the terminal skip.
+            state.emit(JobEvent::RemoteExistingReview(RemoteExistingReview {
+                job: id,
+                key: key.as_str().to_owned(),
+                local_path: Some(local_path),
+                local_size,
+                remote: details,
+            }));
+            state.finish(id, JobPhase::SkippedRemoteExisting, message);
+            Ok(())
+        }
         Err(error) => Err(map_engine_failure(&state, id, &key, error)),
     }
 }
@@ -278,14 +325,14 @@ fn register_selected(engine: &objport_core::Engine, spec: &UploadSpec) -> Result
             snapshot.source_path.display()
         )));
     }
-    // Failed/aborted rows are restarted deliberately below; the engine's
-    // restart explicitly adopts the current local identity for a fresh
-    // attempt. Every other durable status is immutable until the user restarts
-    // or rescans it, so a changed selected file must fail closed.
+    // Failed/aborted rows are restarted deliberately; skipped-remote-existing
+    // rows are re-decided by a fresh HEAD (skip again or upload if missing).
+    // Every other durable status is immutable until the user restarts or
+    // rescans it, so a changed selected file must fail closed.
     if snapshot.fingerprint != fingerprint
         && !matches!(
             snapshot.status,
-            ObjectStatus::Failed | ObjectStatus::Aborted
+            ObjectStatus::Failed | ObjectStatus::Aborted | ObjectStatus::SkippedRemoteExisting
         )
     {
         return Err(JobFailure::failed(format!(
@@ -500,6 +547,14 @@ fn finish_report(
             );
             Ok(())
         }
+        ObjectStatus::SkippedRemoteExisting => {
+            state.finish(
+                id,
+                JobPhase::SkippedRemoteExisting,
+                "Upload skipped: remote key already exists. Nothing was overwritten.",
+            );
+            Ok(())
+        }
         ObjectStatus::CompleteUncertain | ObjectStatus::TransitionUncertain => {
             state.finish(
                 id,
@@ -565,28 +620,20 @@ fn map_engine_failure(
 ) -> JobFailure {
     let kind = error.kind();
     let message = format!("Upload failed for {key}: {error}");
-    let phase = match kind {
-        ErrorKind::Ambiguous => JobPhase::NeedsAttention,
-        ErrorKind::Manifest => {
-            let snapshot = state
-                .lock_jobs()
-                .get(&id)
-                .map(|job| job.message.clone())
-                .unwrap_or_default();
-            if snapshot.contains("already exists") || snapshot.contains("foreign identity") {
-                JobPhase::Conflict
-            } else {
-                JobPhase::Failed
-            }
-        }
-        ErrorKind::Integrity | ErrorKind::Capability => JobPhase::Failed,
-        ErrorKind::InvalidInput | ErrorKind::Local | ErrorKind::Storage | ErrorKind::Locked => {
-            JobPhase::Failed
-        }
-    };
+    let snapshot = state
+        .lock_jobs()
+        .get(&id)
+        .map(|job| job.message.clone())
+        .unwrap_or_default();
+    let phase = phase_for_engine_failure(kind, &snapshot);
     let mut failure = match phase {
         JobPhase::Conflict => JobFailure::conflict(message),
         JobPhase::NeedsAttention => JobFailure::attention(message),
+        JobPhase::SkippedRemoteExisting => JobFailure {
+            phase,
+            message,
+            diagnostics: None,
+        },
         _ => JobFailure::failed(message),
     };
     // A conflict is a terminal, non-retryable outcome. Keep the durable
@@ -600,10 +647,33 @@ fn map_engine_failure(
     failure
 }
 
+/// Map an engine error kind to a terminal queue phase. The manifest message is
+/// used only to distinguish a durable manifest conflict from other manifest
+/// errors; a remote-existing skip is always its own phase, never Conflict.
+fn phase_for_engine_failure(kind: ErrorKind, manifest_message: &str) -> JobPhase {
+    match kind {
+        ErrorKind::Ambiguous => JobPhase::NeedsAttention,
+        ErrorKind::SkippedRemoteExisting => JobPhase::SkippedRemoteExisting,
+        ErrorKind::Manifest => {
+            if manifest_message.contains("already exists")
+                || manifest_message.contains("foreign identity")
+            {
+                JobPhase::Conflict
+            } else {
+                JobPhase::Failed
+            }
+        }
+        ErrorKind::Integrity | ErrorKind::Capability => JobPhase::Failed,
+        ErrorKind::InvalidInput | ErrorKind::Local | ErrorKind::Storage | ErrorKind::Locked => {
+            JobPhase::Failed
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use crate::jobs::queue::UploadLifecycle;
-    use objport_core::StorageClass;
+    use crate::jobs::queue::{JobPhase, UploadLifecycle};
+    use objport_core::{ErrorKind, StorageClass};
 
     #[test]
     fn transition_target_is_required_for_convert_lifecycle() {
@@ -615,5 +685,20 @@ mod tests {
             Some(StorageClass::Archive)
         );
         assert_eq!(UploadLifecycle::Standard.requires_transition(), None);
+    }
+
+    #[test]
+    fn skipped_remote_existing_maps_to_its_own_terminal_phase() {
+        let phase = super::phase_for_engine_failure(ErrorKind::SkippedRemoteExisting, "");
+        assert_eq!(phase, JobPhase::SkippedRemoteExisting);
+        assert_ne!(phase, JobPhase::Failed);
+        assert_ne!(phase, JobPhase::Conflict);
+        assert!(phase.is_terminal());
+        assert!(phase.is_success());
+        // The durable-manifest conflict mapper still reports a real conflict.
+        assert_eq!(
+            super::phase_for_engine_failure(ErrorKind::Manifest, "already exists and is not owned"),
+            JobPhase::Conflict
+        );
     }
 }

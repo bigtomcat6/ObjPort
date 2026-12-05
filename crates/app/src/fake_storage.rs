@@ -34,6 +34,8 @@ pub struct Behavior {
     /// Commit the completed object, then return a transient error. Simulates a
     /// response that was lost after the provider applied the write.
     pub complete_commits_then_fails: bool,
+    pub collide_at_complete: bool,
+    pub deny_abort: bool,
     /// Fail the copy before mutating remote state.
     pub copy_fails_before_commit: bool,
 }
@@ -45,6 +47,7 @@ struct FakeObject {
     metadata: PortableMetadata,
     identity: ObjectIdentity,
     crc64_xz: Option<Checksum>,
+    last_modified: Option<String>,
 }
 
 struct FakeUpload {
@@ -68,6 +71,7 @@ struct State {
     copies: usize,
     completes: usize,
     heads: usize,
+    aborts: usize,
 }
 
 pub struct FakeStorage {
@@ -135,6 +139,24 @@ impl FakeStorage {
         self.state.lock().unwrap().completes
     }
 
+    pub fn abort_count(&self) -> usize {
+        self.state.lock().unwrap().aborts
+    }
+
+    pub fn remove_object(&self, key: &str) {
+        self.state.lock().unwrap().objects.remove(key);
+    }
+
+    pub fn omit_last_modified(&self, key: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .objects
+            .get_mut(key)
+            .unwrap()
+            .last_modified = None;
+    }
+
     pub fn object_class(&self, key: &str) -> Option<StorageClass> {
         self.state
             .lock()
@@ -167,6 +189,7 @@ impl FakeStorage {
                 metadata,
                 identity,
                 crc64_xz: Some(Checksum::crc64_xz(data)),
+                last_modified: Some("2024-01-01T00:00:00Z".to_owned()),
             },
         );
     }
@@ -202,6 +225,7 @@ impl FakeStorage {
                 sha256: Some(object.metadata.sha256.clone()),
                 crc64_xz: object.crc64_xz.clone(),
                 attempt_token: Some(object.metadata.attempt_token.clone()),
+                last_modified: object.last_modified.clone(),
             }),
         }
     }
@@ -316,6 +340,9 @@ impl Storage for FakeStorage {
         &self,
         request: CompleteRequest<'_>,
     ) -> Result<CompletedMultipart, StorageError> {
+        if self.behavior.lock().unwrap().collide_at_complete {
+            self.inject_foreign(request.key.as_str(), b"foreign object");
+        }
         let mut state = self.state.lock().unwrap();
         state.completes += 1;
         if !request.create_only {
@@ -376,6 +403,7 @@ impl Storage for FakeStorage {
                 metadata,
                 identity: identity.clone(),
                 crc64_xz: Some(Checksum::crc64_xz(&data)),
+                last_modified: Some("2024-01-01T00:00:00Z".to_owned()),
             },
         );
         state.uploads.remove(request.upload_id);
@@ -390,6 +418,12 @@ impl Storage for FakeStorage {
 
     async fn abort_multipart(&self, request: AbortRequest<'_>) -> Result<(), StorageError> {
         let mut state = self.state.lock().unwrap();
+        state.aborts += 1;
+        if self.behavior.lock().unwrap().deny_abort {
+            return Err(StorageError::Permanent {
+                message: "abort denied".into(),
+            });
+        }
         state.uploads.remove(request.upload_id);
         Ok(())
     }

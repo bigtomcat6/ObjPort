@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use async_channel::{Receiver, Sender};
 use async_trait::async_trait;
+use objport_core::engine::is_legacy_collision_failure;
 use objport_core::{
     AbortRequest, Checksum, CompleteRequest, CompletedMultipart, Engine, EngineConfig,
     Error as CoreError, Event as CoreEvent, FileFingerprint, HeadObject, HeadRequest,
@@ -1581,6 +1582,15 @@ fn apply_core_event(event: &CoreEvent, shared: &Arc<Mutex<SharedState>>, sink: &
                 },
             );
         }
+        CoreEvent::UploadSkippedRemoteExisting { key, message } => {
+            set_message(
+                shared,
+                sink,
+                key.as_str(),
+                ItemPhase::Skipped,
+                format!("{message}. The remote object was left untouched."),
+            );
+        }
         CoreEvent::UploadAborted { key } => {
             set_message(
                 shared,
@@ -1805,7 +1815,16 @@ async fn run_retry_batch(
                         ItemPhase::Failed,
                         "Retry could not find this object in the durable manifest.".to_owned(),
                     ),
-                    Some(snapshot) if is_conflict_message(&snapshot.last_error.clone().unwrap_or_default()) =>
+                    // A legacy HEAD/Complete collision is reopened by core with a
+                    // fresh HEAD; do not mark it as Conflict and do not restart
+                    // its tracked upload here.
+                    Some(snapshot) if is_conflict_message(
+                        &snapshot.last_error.clone().unwrap_or_default(),
+                        ) &&
+                        !is_legacy_collision_failure(
+                            &key,
+                            &snapshot.last_error.clone().unwrap_or_default(),
+                        ) =>
                     {
                         set_message(
                             &shared,
@@ -1855,6 +1874,21 @@ async fn run_retry_batch(
                                     total,
                                 ),
                             }
+                        }
+                        ObjectStatus::Failed
+                            if snapshot.last_error.as_deref().is_some_and(|message| {
+                                is_legacy_collision_failure(&key, message)
+                            }) =>
+                        {
+                            // Let core reopen this row with a fresh HEAD instead
+                            // of eager abort/restart.
+                            seed_from_snapshot(&engine, &key, &shared, &sink);
+                            let result = engine.upload_key(&key).await;
+                            let status = match &result {
+                                Ok(report) => status_from_report(report, total, None),
+                                Err(error) => status_from_error(&key, error, total),
+                            };
+                            publish_status(&shared, &sink, status);
                         }
                         ObjectStatus::Failed | ObjectStatus::Aborted => {
                             match engine.restart_key(&key).await {
@@ -2271,6 +2305,13 @@ pub(crate) fn status_from_snapshot(snapshot: &ObjectSnapshot, part_size: u64) ->
             ItemPhase::Skipped,
             "Aborted; no object was completed.".to_owned(),
         ),
+        ObjectStatus::SkippedRemoteExisting => (
+            ItemPhase::Skipped,
+            snapshot
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Remote key already exists; nothing was overwritten.".to_owned()),
+        ),
     };
     let bytes_done = if snapshot.status == ObjectStatus::Verified
         || snapshot.status == ObjectStatus::Archived
@@ -2398,6 +2439,15 @@ pub(crate) fn status_from_error(key: &ObjectKey, error: &CoreError, total: u64) 
                 archive: None,
             }
         }
+        CoreError::SkippedRemoteExisting { .. } => ItemStatus {
+            id: ItemId::new(key.as_str()),
+            phase: ItemPhase::Skipped,
+            bytes_done: 0,
+            bytes_total: total,
+            attempts: 0,
+            message: format!("{error}. The remote object was left untouched."),
+            archive: None,
+        },
         CoreError::Storage(StorageError::Transient { .. }) => ItemStatus {
             id: ItemId::new(key.as_str()),
             phase: ItemPhase::RetryPending,

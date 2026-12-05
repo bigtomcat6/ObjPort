@@ -43,6 +43,7 @@ zeroize = "=1.9.2"
 security-framework = { version = "=3.7.0", default-features = false }
 
 [dev-dependencies]
+rusqlite = { version = "0.43", default-features = false }
 tempfile = "=3.27.0"
 
 # This crate is a member of the repository workspace. Run Cargo commands from

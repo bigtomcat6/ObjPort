@@ -446,6 +446,7 @@ fn head_object(object: &DemoObject) -> HeadObject {
             object.crc64_xz.clone(),
         )),
         attempt_token: Some("demo-attempt".to_owned()),
+        last_modified: Some(object.last_modified.clone()),
     }
 }
 

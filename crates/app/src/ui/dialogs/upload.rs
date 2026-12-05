@@ -595,6 +595,10 @@ impl Render for UploadDialog {
                         .child(policy_row(DuplicatePolicy::Rename)),
                 )
                 .child(note(
+                    tr(locale, "upload.duplicateScopeNote").to_owned(),
+                    colors,
+                ))
+                .child(note(
                     tr(locale, "upload.overwriteWarning").to_owned(),
                     colors,
                 )),
@@ -900,5 +904,23 @@ mod tests {
         let rendered = fill(template, &[("class", class.to_owned())]);
         assert!(rendered.contains(class));
         assert!(!rendered.contains("DeepColdArchive"));
+    }
+
+    #[test]
+    fn duplicate_policy_copy_scopes_the_policy_and_never_overwrites() {
+        for locale in [Locale::En, Locale::Zh] {
+            assert!(!tr(locale, "upload.duplicateScopeNote").is_empty());
+            assert!(!tr(locale, "upload.overwriteWarning").is_empty());
+        }
+        let english_scope = tr(Locale::En, "upload.duplicateScopeNote").to_ascii_lowercase();
+        assert!(english_scope.contains("this selection"));
+        let english_warning = tr(Locale::En, "upload.overwriteWarning").to_ascii_lowercase();
+        assert!(english_warning.contains("skipped"));
+        assert!(english_warning.contains("never"));
+        let chinese_scope = tr(Locale::Zh, "upload.duplicateScopeNote");
+        assert!(chinese_scope.contains("本次选择"));
+        let chinese_warning = tr(Locale::Zh, "upload.overwriteWarning");
+        assert!(chinese_warning.contains("跳过"));
+        assert!(chinese_warning.contains("绝不会"));
     }
 }

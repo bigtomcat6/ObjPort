@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::storage::StorageError;
+use crate::storage::{RemoteHeadDetails, StorageError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -20,6 +20,10 @@ pub enum ErrorKind {
     Ambiguous,
     /// Another engine process currently owns the manifest.
     Locked,
+    /// The target key already exists remotely with a different identity; the
+    /// upload was skipped without writing. Distinct from Conflict (local source
+    /// mismatch) and Failed (transient/permanent error).
+    SkippedRemoteExisting,
 }
 
 #[derive(Debug, Error)]
@@ -42,6 +46,14 @@ pub enum Error {
     Locked(String),
     #[error("manifest database error: {0}")]
     Database(#[from] rusqlite::Error),
+    /// The remote key already exists and is not this attempt's object. No
+    /// bytes were written; the caller reports it as skipped, never as success
+    /// or conflict.
+    #[error("{message}")]
+    SkippedRemoteExisting {
+        message: String,
+        details: RemoteHeadDetails,
+    },
 }
 
 impl Error {
@@ -56,6 +68,7 @@ impl Error {
             Self::Ambiguous(_) => ErrorKind::Ambiguous,
             Self::Locked(_) => ErrorKind::Locked,
             Self::Database(_) => ErrorKind::Manifest,
+            Self::SkippedRemoteExisting { .. } => ErrorKind::SkippedRemoteExisting,
         }
     }
 

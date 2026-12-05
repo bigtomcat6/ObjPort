@@ -37,6 +37,7 @@ pub struct FakeObject {
     pub metadata: PortableMetadata,
     pub identity: ObjectIdentity,
     pub crc64_xz: Option<Checksum>,
+    pub last_modified: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -75,6 +76,7 @@ pub struct FakeConfig {
     pub copy_commit_then_fail: bool,
     pub head_failures: usize,
     pub head_crc_mismatch: bool,
+    pub abort_permanent_failure: bool,
     pub head_delay_when_missing: Option<std::time::Duration>,
     pub list_page_size: usize,
     pub list_delay_when_parts_present: Option<std::time::Duration>,
@@ -119,6 +121,7 @@ impl Default for FakeConfig {
             copy_commit_then_fail: false,
             head_failures: 0,
             head_crc_mismatch: false,
+            abort_permanent_failure: false,
             head_delay_when_missing: None,
             list_page_size: 2,
             list_delay_when_parts_present: None,
@@ -157,6 +160,7 @@ pub struct FakeStorage {
     state: Mutex<State>,
     config: Mutex<FakeConfig>,
     pub on_missing_head: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    pub stall_present_head: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
 
 impl Default for FakeStorage {
@@ -176,6 +180,7 @@ impl FakeStorage {
             state: Mutex::new(State::default()),
             config: Mutex::new(FakeConfig::default()),
             on_missing_head: Mutex::new(None),
+            stall_present_head: Mutex::new(None),
         }
     }
 
@@ -298,6 +303,7 @@ impl FakeStorage {
                 metadata,
                 identity,
                 crc64_xz: Some(Checksum::crc64_xz(data)),
+                last_modified: Some("2024-01-01T00:00:00Z".into()),
             },
         );
     }
@@ -364,6 +370,7 @@ impl FakeStorage {
                 sha256: Some(object.metadata.sha256.clone()),
                 crc64_xz: object.crc64_xz.clone(),
                 attempt_token: Some(object.metadata.attempt_token.clone()),
+                last_modified: object.last_modified.clone(),
             }),
         }
     }
@@ -633,6 +640,7 @@ impl Storage for FakeStorage {
                 metadata,
                 identity: identity.clone(),
                 crc64_xz: crc,
+                last_modified: Some("2024-01-01T00:00:00Z".into()),
             },
         );
         state.uploads.remove(request.upload_id);
@@ -645,6 +653,11 @@ impl Storage for FakeStorage {
     }
 
     async fn abort_multipart(&self, request: AbortRequest<'_>) -> Result<(), StorageError> {
+        if self.config.lock().unwrap().abort_permanent_failure {
+            return Err(StorageError::Permanent {
+                message: "injected abort denial".into(),
+            });
+        }
         let mut state = self.state.lock().unwrap();
         let upload =
             state
@@ -699,6 +712,11 @@ impl Storage for FakeStorage {
             }
         }
         let mut head = head?;
+        let stalled = self.stall_present_head.lock().unwrap().take();
+        if let Some(entered) = stalled {
+            let _ = entered.send(());
+            std::future::pending::<()>().await;
+        }
         if omit_sha {
             head.sha256 = None;
         }

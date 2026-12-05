@@ -554,7 +554,7 @@ fn verified_upload_reports_success_from_durable_state() {
 }
 
 #[test]
-fn foreign_object_is_a_conflict_and_is_never_overwritten() {
+fn foreign_object_is_skipped_and_is_never_overwritten() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("source");
     write_raw(&root);
@@ -565,12 +565,24 @@ fn foreign_object_is_a_conflict_and_is_never_overwritten() {
     bridge.upload(&root, false);
     let events = bridge.wait_for_finished(Duration::from_secs(10));
 
+    // A pre-existing foreign object is a terminal skip, not a conflict or a
+    // failure: nothing was written and nothing will be retried.
     assert!(
-        phases(&events).contains(&ItemPhase::Conflict),
-        "expected a Conflict status, saw {:?}",
+        phases(&events).contains(&ItemPhase::Skipped),
+        "expected a Skipped status, saw {:?}",
         phases(&events)
     );
-    assert_eq!(finished(&events), Some((0, 1, 0, 0)));
+    assert!(
+        !phases(&events).contains(&ItemPhase::Conflict),
+        "a remote-existing skip is not a conflict, saw {:?}",
+        phases(&events)
+    );
+    assert!(
+        !phases(&events).contains(&ItemPhase::Failed),
+        "a remote-existing skip is not a failure, saw {:?}",
+        phases(&events)
+    );
+    assert_eq!(finished(&events), Some((0, 0, 1, 0)));
     // The foreign object still exists and was not replaced with our bytes.
     assert!(bridge.storage.object_exists(KEY));
     bridge.shutdown();
@@ -774,6 +786,7 @@ fn snapshot_mapping_keeps_uncertain_states_out_of_failed() {
         ),
         (ObjectStatus::Failed, ItemPhase::Failed),
         (ObjectStatus::Aborted, ItemPhase::Skipped),
+        (ObjectStatus::SkippedRemoteExisting, ItemPhase::Skipped),
     ];
     for (status, expected) in cases {
         let mapped = crate::engine_bridge::tests_support::status_from_snapshot(
