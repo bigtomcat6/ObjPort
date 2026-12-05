@@ -1344,3 +1344,177 @@ fn reducer_facing_view_types_match_dialog_expectations() {
     assert_eq!(RestoreMode::Expedited.as_str(), "Expedited");
     let _ = DuplicatePolicy::Skip;
 }
+
+#[test]
+fn upload_remote_existing_is_a_separate_terminal_tally_with_review_and_no_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = FakeStorage::new().handle();
+    let engine = engine_for(storage.clone(), temp.path());
+    let source = temp.path().join("source");
+    write_raw(&source, "photos/2024/a.raw", &vec![7_u8; 300 * 1024]);
+    let planner = ScanPlanner::new(["raw"]).unwrap();
+    let report = engine.scan(&planner, &source, "photos/2024").unwrap();
+    let key = report.keys[0].clone();
+    storage.inject_foreign(key.as_str(), b"existing remote bytes");
+    let browser = FakeBrowser::new().handle();
+    browser.put(
+        key.as_str(),
+        b"existing remote bytes",
+        StorageClass::Standard,
+    );
+    let queue = queue_with(browser.clone(), Some(engine.clone()));
+    let events = queue.events();
+    let submission = queue
+        .enqueue_upload(crate::jobs::UploadBatch {
+            scope: queue.scope_stamp(),
+            lifecycle: crate::jobs::UploadLifecycle::Standard,
+            entries: vec![crate::jobs::UploadEntry::new(key.clone(), 300 * 1024)],
+        })
+        .unwrap();
+    assert!(submission.rejected.is_empty());
+    let job = wait_for_job(&queue, submission.job_ids[0], Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        job.phase,
+        JobPhase::SkippedRemoteExisting,
+        "{}",
+        job.message
+    );
+
+    // The remote-existing skip has its own tally and is not an error, conflict
+    // or ordinary skip.
+    let snapshot = queue.snapshot();
+    assert_eq!(snapshot.skipped_remote_existing, 1);
+    assert_eq!(snapshot.failed, 0);
+    assert_eq!(snapshot.conflicts, 0);
+    assert_eq!(snapshot.skipped, 0);
+    assert!(JobPhase::SkippedRemoteExisting.is_terminal());
+    assert_eq!(
+        engine.snapshot_key(&key).unwrap().unwrap().status,
+        objport_core::ObjectStatus::SkippedRemoteExisting
+    );
+    assert!(storage.object_exists(key.as_str()));
+
+    // The transfer panel receives one transient review row with the full key,
+    // local path/size and the best-effort remote HEAD details.
+    let mut review = None;
+    while let Ok(event) = events.try_recv() {
+        if let crate::jobs::JobEvent::RemoteExistingReview(row) = event {
+            review = Some(row);
+        }
+    }
+    let review = review.expect("a skip must publish a review row");
+    assert_eq!(review.key, key.as_str());
+    assert_eq!(review.local_size, 300 * 1024);
+    assert!(review
+        .local_path
+        .as_deref()
+        .is_some_and(|path| path.ends_with("a.raw")));
+    assert_eq!(
+        review.remote.size,
+        Some(b"existing remote bytes".len() as u64)
+    );
+    assert_eq!(review.remote.storage_class, Some(StorageClass::Standard));
+    assert_eq!(
+        review.remote.last_modified.as_deref(),
+        Some("2024-01-01T00:00:00Z")
+    );
+
+    // Retry Failed excludes this terminal skip: nothing is re-dispatched, so
+    // the engine does not even perform another HEAD.
+    let heads = storage.head_count();
+    queue.retry_failed();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        queue.job(submission.job_ids[0]).unwrap().phase,
+        JobPhase::SkippedRemoteExisting
+    );
+    assert_eq!(storage.head_count(), heads);
+    assert_eq!(queue.snapshot().skipped_remote_existing, 1);
+    queue.shutdown();
+}
+
+#[test]
+fn upload_remote_existing_review_keeps_unknown_fields_as_unknown() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = FakeStorage::new().handle();
+    let engine = engine_for(storage.clone(), temp.path());
+    let source = temp.path().join("source");
+    write_raw(&source, "unknown-fields.raw", b"local bytes");
+    let planner = ScanPlanner::new(["raw"]).unwrap();
+    let report = engine.scan(&planner, &source, "photos/2024").unwrap();
+    let key = report.keys[0].clone();
+    storage.inject_foreign(key.as_str(), b"remote bytes");
+    // Deliberately do not seed the browse fake: head_details fails and the
+    // engine HEAD fallback cannot report a last-modified time.
+    let browser = FakeBrowser::new().handle();
+    let queue = queue_with(browser.clone(), Some(engine.clone()));
+    let events = queue.events();
+    let id = queue
+        .enqueue_upload(crate::jobs::UploadBatch {
+            scope: queue.scope_stamp(),
+            lifecycle: crate::jobs::UploadLifecycle::Standard,
+            entries: vec![crate::jobs::UploadEntry::new(key.clone(), 11)],
+        })
+        .unwrap()
+        .job_ids[0];
+    let job = wait_for_job(&queue, id, Duration::from_secs(5)).unwrap();
+    assert_eq!(
+        job.phase,
+        JobPhase::SkippedRemoteExisting,
+        "{}",
+        job.message
+    );
+    let mut review = None;
+    while let Ok(event) = events.try_recv() {
+        if let crate::jobs::JobEvent::RemoteExistingReview(row) = event {
+            review = Some(row);
+        }
+    }
+    let review = review.expect("a skip must publish a review row");
+    assert_eq!(review.remote.size, Some(b"remote bytes".len() as u64));
+    assert_eq!(review.remote.storage_class, Some(StorageClass::Standard));
+    assert_eq!(
+        review.remote.last_modified, None,
+        "a field the adapter cannot report stays unknown instead of being guessed"
+    );
+    queue.shutdown();
+}
+
+#[test]
+fn local_key_assigned_to_another_local_file_is_still_a_conflict_not_a_skip() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = FakeStorage::new().handle();
+    let engine = engine_for(storage.clone(), temp.path());
+    let first = temp.path().join("first");
+    let second = temp.path().join("second");
+    write_raw(&first, "photos/2024/a.raw", b"first bytes");
+    write_raw(&second, "photos/2024/a.raw", b"second bytes");
+    let planner = ScanPlanner::new(["raw"]).unwrap();
+    let report = engine.scan(&planner, &first, "photos/2024").unwrap();
+    let key = report.keys[0].clone();
+    // Finish the first file so its row is no longer a refreshable pending row.
+    run(engine.upload_key(&key)).unwrap();
+    let browser = FakeBrowser::new().handle();
+    let queue = queue_with(browser.clone(), Some(engine.clone()));
+    let id = queue
+        .enqueue_upload(crate::jobs::UploadBatch {
+            scope: queue.scope_stamp(),
+            lifecycle: crate::jobs::UploadLifecycle::Standard,
+            entries: vec![crate::jobs::UploadEntry {
+                key: key.clone(),
+                size_bytes: 12,
+                source_path: Some(std::fs::canonicalize(second.join("photos/2024/a.raw")).unwrap()),
+            }],
+        })
+        .unwrap()
+        .job_ids[0];
+    let job = wait_for_job(&queue, id, Duration::from_secs(5)).unwrap();
+    assert_eq!(job.phase, JobPhase::Conflict, "{}", job.message);
+    assert!(
+        job.message.contains("different source file"),
+        "{}",
+        job.message
+    );
+    assert_eq!(queue.snapshot().skipped_remote_existing, 0);
+    queue.shutdown();
+}

@@ -238,7 +238,7 @@ fn selected_registration_rejects_duplicate_destinations_and_unsafe_paths() {
 }
 
 #[tokio::test]
-async fn selected_extensionless_upload_still_refuses_an_existing_foreign_object() {
+async fn selected_extensionless_upload_skips_an_existing_foreign_object() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("picked");
     fs::create_dir_all(&root).unwrap();
@@ -257,6 +257,11 @@ async fn selected_extensionless_upload_still_refuses_an_existing_foreign_object(
     );
 
     let error = engine.upload_key(&key).await.unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Manifest);
+    assert_eq!(error.kind(), ErrorKind::SkippedRemoteExisting);
     assert_eq!(fake.object(key.as_str()).unwrap().data, b"existing bytes");
+    assert_eq!(
+        engine.snapshot_key(&key).unwrap().unwrap().status,
+        objport_core::ObjectStatus::SkippedRemoteExisting,
+        "a selected file whose remote key exists is skipped, never Failed"
+    );
 }

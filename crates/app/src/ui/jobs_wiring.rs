@@ -132,6 +132,18 @@ impl ObjPortApp {
             JobEvent::JobRemoved(id) => {
                 self.job_rows.retain(|row| row.id != (slot, id.0));
             }
+            JobEvent::RemoteExistingReview(review) => {
+                // Transient only; `push` dedupes by (slot, job) so a repeated
+                // event for the same skipped job cannot duplicate the row.
+                self.skip_reviews.push(crate::ui::shell::SkipReviewRow {
+                    slot,
+                    job: review.job,
+                    key: review.key,
+                    local_path: review.local_path,
+                    local_size: review.local_size,
+                    remote: review.remote,
+                });
+            }
             JobEvent::QueueChanged(snapshot) => {
                 self.job_queues[slot].speed_bps = snapshot.speed_bps
             }
@@ -627,6 +639,17 @@ impl ObjPortApp {
         }
         cx.notify();
     }
+
+    /// Acknowledge one transient skip review row. This never changes queue
+    /// statistics and never contacts storage: the upload was already skipped.
+    pub(crate) fn confirm_skip_review(&mut self, slot: usize, job: crate::jobs::JobId) {
+        let _ = self.skip_reviews.confirm(slot, job);
+    }
+
+    /// Acknowledge every pending skip review row (selection/select-all bulk).
+    pub(crate) fn confirm_all_skip_reviews(&mut self) {
+        let _ = self.skip_reviews.confirm_all();
+    }
 }
 
 fn job_phase(phase: JobPhase) -> JobRowPhase {
@@ -642,6 +665,7 @@ fn job_phase(phase: JobPhase) -> JobRowPhase {
         JobPhase::Paused => Row::Paused,
         JobPhase::Completed => Row::Completed,
         JobPhase::Skipped => Row::Skipped,
+        JobPhase::SkippedRemoteExisting => Row::SkippedRemoteExisting,
         JobPhase::Failed => Row::Failed,
         JobPhase::Conflict => Row::Conflict,
         JobPhase::NeedsAttention => Row::Attention,

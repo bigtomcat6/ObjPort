@@ -369,6 +369,12 @@ pub enum Event {
         key: ObjectKey,
         message: String,
     },
+    /// The upload wrote nothing because the remote key already exists with a
+    /// different identity. This is a terminal skip, never a failure or success.
+    UploadSkippedRemoteExisting {
+        key: ObjectKey,
+        message: String,
+    },
     UploadAborted {
         key: ObjectKey,
     },
@@ -671,22 +677,36 @@ impl Engine {
     }
 
     /// Abort only a still-incomplete multipart upload. Completed, uncertain
-    /// completion and verified objects are refused; nothing is deleted.
+    /// completion, and verified objects are refused; a skipped-remote-existing
+    /// row may still be cleaned up because its multipart upload never completed.
+    /// Nothing completed is deleted.
     pub async fn abort_key(&self, key: &ObjectKey) -> Result<bool> {
         let _guard = self.key_guard(key).await;
         self.abort_locked(key).await
     }
 
-    /// Explicitly restart a failed or aborted object with a fresh attempt.
-    /// Ambiguous completion/transition states are refused; reconcile or abort
-    /// those first. The current local file identity is adopted for the fresh
-    /// attempt, so an edited source can be retried deliberately.
+    /// Explicitly restart a failed, aborted, or skipped-remote-existing object
+    /// with a fresh attempt. Ambiguous completion/transition states are
+    /// refused; reconcile or abort those first. The current local file identity
+    /// is adopted for the fresh attempt, so an edited source can be retried
+    /// deliberately.
     pub async fn restart_key(&self, key: &ObjectKey) -> Result<bool> {
         let _guard = self.key_guard(key).await;
+        self.restart_locked(key).await
+    }
+
+    /// Internal restart used by callers that already hold the key guard (for
+    /// example the `SkippedRemoteExisting` re-decision path inside
+    /// `upload_locked`). Semantics match [`Engine::restart_key`].
+    async fn restart_locked(&self, key: &ObjectKey) -> Result<bool> {
         let record = self.object(key)?;
-        if !matches!(record.status, ObjectStatus::Failed | ObjectStatus::Aborted) {
+        if !matches!(
+            record.status,
+            ObjectStatus::Failed | ObjectStatus::Aborted | ObjectStatus::SkippedRemoteExisting
+        ) {
             return Err(Error::Manifest(
-                "restart is only allowed for failed or aborted objects".into(),
+                "restart is only allowed for failed, aborted or skipped-remote-existing objects"
+                    .into(),
             ));
         }
         // Explicit restart may adopt the current local file identity. This is a
@@ -833,6 +853,33 @@ impl Engine {
                     record.last_error.as_deref().unwrap_or("no detail")
                 )));
             }
+            ObjectStatus::SkippedRemoteExisting => {
+                // A skipped row is re-decided with a fresh HEAD only: present
+                // still means skip (never claim it), missing means the old
+                // rejected attempt may be discarded and a fresh upload started.
+                match self.head_raw(key).await? {
+                    Some(_) => {
+                        let message =
+                            "target object already exists and is not owned by this attempt";
+                        self.manifest.mark_skipped_remote_existing(
+                            &scope,
+                            key,
+                            record.attempt_token.as_deref(),
+                            false,
+                            message,
+                        )?;
+                        self.emit(Event::UploadSkippedRemoteExisting {
+                            key: key.clone(),
+                            message: message.into(),
+                        });
+                        return Err(Error::SkippedRemoteExisting(message.into()));
+                    }
+                    None => {
+                        self.restart_locked(key).await?;
+                        record = self.object(key)?;
+                    }
+                }
+            }
             ObjectStatus::Pending | ObjectStatus::Uploading | ObjectStatus::Paused => {}
         }
 
@@ -862,13 +909,24 @@ impl Engine {
                         .await?;
                     return Ok(self.report_from_snapshot(snapshot, transition));
                 }
+                // The remote key exists with a different identity than this
+                // attempt. No bytes are written; the existing remote object is
+                // left untouched. Record a terminal skip (not a failure and not
+                // an ownership claim) so a repeated attempt can fresh-HEAD
+                // instead of replaying a rejected completion.
                 let message = "target object already exists and is not owned by this attempt";
-                self.manifest.mark_failed(&scope, key, message)?;
-                self.emit(Event::UploadFailed {
+                self.manifest.mark_skipped_remote_existing(
+                    &scope,
+                    key,
+                    record.attempt_token.as_deref(),
+                    false,
+                    message,
+                )?;
+                self.emit(Event::UploadSkippedRemoteExisting {
                     key: key.clone(),
                     message: message.into(),
                 });
-                return Err(Error::Manifest(message.into()));
+                return Err(Error::SkippedRemoteExisting(message.into()));
             }
         }
 
@@ -1193,11 +1251,27 @@ impl Engine {
                     }
                 }
             }
-            Err(
-                error @ (StorageError::AlreadyExists { .. }
-                | StorageError::Conflict { .. }
-                | StorageError::Unsupported { .. }),
-            ) => {
+            Err(_error @ StorageError::AlreadyExists { .. }) => {
+                // The provider explicitly refused the create because the key
+                // already exists. No bytes were written. Record a terminal skip
+                // (not Failed, not success) and keep the multipart attempt
+                // abortable/resumable: the rejected completion is reset from
+                // CompleteUncertain to ReadyToComplete in the same transaction.
+                let message = "target object already exists and is not owned by this attempt";
+                self.manifest.mark_skipped_remote_existing(
+                    &scope,
+                    key,
+                    Some(&attempt.token),
+                    true,
+                    message,
+                )?;
+                self.emit(Event::UploadSkippedRemoteExisting {
+                    key: key.clone(),
+                    message: message.into(),
+                });
+                Err(Error::SkippedRemoteExisting(message.into()))
+            }
+            Err(error @ (StorageError::Conflict { .. } | StorageError::Unsupported { .. })) => {
                 self.manifest
                     .mark_failed(&scope, key, &format!("Complete rejected: {error}"))?;
                 Err(Error::Storage(error))
@@ -1768,7 +1842,11 @@ impl Engine {
         let scope = self.scope();
         let record = self.object(key)?;
         let can_cleanup_failed = record.status == ObjectStatus::Failed;
-        if !record.status.is_incomplete_upload() && !can_cleanup_failed {
+        // A skipped-remote-existing row may still own an incomplete multipart
+        // upload. Keep it abortable so the remote fragments can be cleaned up
+        // and the part receipts remain recorded as history.
+        let can_cleanup_skipped = record.status == ObjectStatus::SkippedRemoteExisting;
+        if !record.status.is_incomplete_upload() && !can_cleanup_failed && !can_cleanup_skipped {
             return Err(Error::Manifest(
                 "only an incomplete upload can be aborted".into(),
             ));
@@ -1878,6 +1956,9 @@ impl Engine {
             | Error::Manifest(_)
             | Error::Integrity(_) => true,
             Error::Ambiguous(_) | Error::Locked(_) | Error::Local(_) | Error::Database(_) => false,
+            // A skip wrote nothing and is not a failure: never mark the durable
+            // row Failed for it.
+            Error::SkippedRemoteExisting(_) => false,
         };
         if !terminal {
             return Ok(());

@@ -86,6 +86,7 @@ pub enum JobPhase {
     Paused,
     Completed,
     Skipped,
+    SkippedRemoteExisting,
     Failed,
     Conflict,
     NeedsAttention,
@@ -95,7 +96,12 @@ impl JobPhase {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Skipped | Self::Failed | Self::Conflict | Self::NeedsAttention
+            Self::Completed
+                | Self::Skipped
+                | Self::SkippedRemoteExisting
+                | Self::Failed
+                | Self::Conflict
+                | Self::NeedsAttention
         )
     }
 
@@ -112,8 +118,13 @@ impl JobPhase {
         )
     }
 
+    /// A skip is a terminal outcome that wrote nothing. It is not a success
+    /// with bytes transferred and it is never retried by Retry Failed.
     pub fn is_success(self) -> bool {
-        matches!(self, Self::Completed | Self::Skipped)
+        matches!(
+            self,
+            Self::Completed | Self::Skipped | Self::SkippedRemoteExisting
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -129,6 +140,7 @@ impl JobPhase {
             Self::Paused => "Paused",
             Self::Completed => "Completed",
             Self::Skipped => "Skipped",
+            Self::SkippedRemoteExisting => "Skipped: remote key exists",
             Self::Failed => "Failed",
             Self::Conflict => "Conflict",
             Self::NeedsAttention => "Needs attention",
@@ -226,6 +238,25 @@ pub struct UploadBatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteExistingDetails {
+    pub size: Option<u64>,
+    pub storage_class: Option<StorageClass>,
+    pub last_modified: Option<String>,
+}
+
+/// One transient transfer-panel review row for a key skipped because it
+/// already exists remotely. It is never persisted; a re-upload may add it
+/// again. The only action is acknowledging the skip: nothing is overwritten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteExistingReview {
+    pub job: JobId,
+    pub key: String,
+    pub local_path: Option<String>,
+    pub local_size: u64,
+    pub remote: RemoteExistingDetails,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobSnapshot {
     pub id: JobId,
     pub kind: JobKind,
@@ -269,6 +300,7 @@ pub struct QueueSnapshot {
     pub paused: usize,
     pub completed: usize,
     pub skipped: usize,
+    pub skipped_remote_existing: usize,
     pub failed: usize,
     pub conflicts: usize,
     pub needs_attention: usize,
@@ -285,6 +317,9 @@ pub enum JobEvent {
     JobAdded(JobSnapshot),
     JobUpdated(JobSnapshot),
     JobFinished(JobSnapshot),
+    /// A terminal skip because the remote key already exists. The shell adds a
+    /// transient review row; the queue statistics stay separate.
+    RemoteExistingReview(RemoteExistingReview),
     JobRemoved(JobId),
     QueueChanged(QueueSnapshot),
     Log(JobLog),
@@ -564,6 +599,7 @@ impl SharedState {
                 JobPhase::Paused => snapshot.paused += 1,
                 JobPhase::Completed => snapshot.completed += 1,
                 JobPhase::Skipped => snapshot.skipped += 1,
+                JobPhase::SkippedRemoteExisting => snapshot.skipped_remote_existing += 1,
                 JobPhase::Failed => snapshot.failed += 1,
                 JobPhase::Conflict => snapshot.conflicts += 1,
                 JobPhase::NeedsAttention => snapshot.needs_attention += 1,
@@ -1222,7 +1258,7 @@ async fn run_one(
     });
     let result = match spec {
         JobSpec::Upload(spec) => {
-            crate::jobs::upload::run_upload(state.clone(), engine, id, spec).await
+            crate::jobs::upload::run_upload(state.clone(), engine, storage.clone(), id, spec).await
         }
         JobSpec::Download(spec) => {
             crate::jobs::download::run_download(state.clone(), storage.clone(), id, spec).await

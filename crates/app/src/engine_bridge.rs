@@ -1581,6 +1581,15 @@ fn apply_core_event(event: &CoreEvent, shared: &Arc<Mutex<SharedState>>, sink: &
                 },
             );
         }
+        CoreEvent::UploadSkippedRemoteExisting { key, message } => {
+            set_message(
+                shared,
+                sink,
+                key.as_str(),
+                ItemPhase::Skipped,
+                format!("{message}. The remote object was left untouched."),
+            );
+        }
         CoreEvent::UploadAborted { key } => {
             set_message(
                 shared,
@@ -1805,7 +1814,11 @@ async fn run_retry_batch(
                         ItemPhase::Failed,
                         "Retry could not find this object in the durable manifest.".to_owned(),
                     ),
-                    Some(snapshot) if is_conflict_message(&snapshot.last_error.clone().unwrap_or_default()) =>
+                    Some(snapshot)
+                        if snapshot.status != ObjectStatus::SkippedRemoteExisting
+                            && is_conflict_message(
+                                &snapshot.last_error.clone().unwrap_or_default(),
+                            ) =>
                     {
                         set_message(
                             &shared,
@@ -2271,6 +2284,13 @@ pub(crate) fn status_from_snapshot(snapshot: &ObjectSnapshot, part_size: u64) ->
             ItemPhase::Skipped,
             "Aborted; no object was completed.".to_owned(),
         ),
+        ObjectStatus::SkippedRemoteExisting => (
+            ItemPhase::Skipped,
+            snapshot
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "Remote key already exists; nothing was overwritten.".to_owned()),
+        ),
     };
     let bytes_done = if snapshot.status == ObjectStatus::Verified
         || snapshot.status == ObjectStatus::Archived
@@ -2398,6 +2418,15 @@ pub(crate) fn status_from_error(key: &ObjectKey, error: &CoreError, total: u64) 
                 archive: None,
             }
         }
+        CoreError::SkippedRemoteExisting(_) => ItemStatus {
+            id: ItemId::new(key.as_str()),
+            phase: ItemPhase::Skipped,
+            bytes_done: 0,
+            bytes_total: total,
+            attempts: 0,
+            message: format!("{error}. The remote object was left untouched."),
+            archive: None,
+        },
         CoreError::Storage(StorageError::Transient { .. }) => ItemStatus {
             id: ItemId::new(key.as_str()),
             phase: ItemPhase::RetryPending,

@@ -162,6 +162,9 @@ pub struct ObjPortApp {
     pub(crate) favorites_view: bool,
     pub(crate) show_fragments: bool,
     pub(crate) demo_notice: Option<String>,
+    /// Transient per-session review rows for uploads skipped because the
+    /// remote key already exists. Never persisted; a re-upload may add again.
+    pub(crate) skip_reviews: SkipReviewList,
     pub(crate) footer_account: Option<String>,
     pub(crate) footer_bucket: Option<String>,
     pub(crate) footer_policy: Option<String>,
@@ -256,9 +259,68 @@ pub(crate) enum JobRowPhase {
     Paused,
     Completed,
     Skipped,
+    SkippedRemoteExisting,
     Failed,
     Conflict,
     Attention,
+}
+
+/// One transient transfer-panel review row for a remote key that was skipped.
+/// It is in-memory only; re-uploading the same key may add it again.
+#[derive(Clone, Debug)]
+pub(crate) struct SkipReviewRow {
+    pub slot: usize,
+    pub job: crate::jobs::JobId,
+    pub key: String,
+    pub local_path: Option<String>,
+    pub local_size: u64,
+    pub remote: crate::jobs::RemoteExistingDetails,
+}
+
+/// In-memory pending review list. Confirming a row only removes it from this
+/// list; queue statistics and the durable manifest are untouched.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SkipReviewList {
+    rows: Vec<SkipReviewRow>,
+}
+
+impl SkipReviewList {
+    pub(crate) fn push(&mut self, row: SkipReviewRow) {
+        if !self
+            .rows
+            .iter()
+            .any(|existing| existing.slot == row.slot && existing.job == row.job)
+        {
+            self.rows.push(row);
+        }
+    }
+
+    pub(crate) fn confirm(&mut self, slot: usize, job: crate::jobs::JobId) -> bool {
+        let before = self.rows.len();
+        self.rows
+            .retain(|row| !(row.slot == slot && row.job == job));
+        self.rows.len() != before
+    }
+
+    /// Bulk confirmation for selection/select-all. Returns how many entries
+    /// were dismissed; nothing else changes.
+    pub(crate) fn confirm_all(&mut self) -> usize {
+        let removed = self.rows.len();
+        self.rows.clear();
+        removed
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn rows(&self) -> &[SkipReviewRow] {
+        &self.rows
+    }
 }
 
 /// A mutation target frozen at plan time.
@@ -490,6 +552,7 @@ impl ObjPortApp {
             favorites_view: false,
             show_fragments: false,
             demo_notice: seed.demo_notice,
+            skip_reviews: SkipReviewList::default(),
             footer_account: seed.footer_account,
             footer_bucket: seed.footer_bucket,
             footer_policy: seed.footer_policy,
@@ -1207,7 +1270,14 @@ impl ObjPortApp {
     pub(crate) fn live_transfer_count(&self) -> usize {
         self.job_rows
             .iter()
-            .filter(|row| !matches!(row.phase, JobRowPhase::Completed | JobRowPhase::Skipped))
+            .filter(|row| {
+                !matches!(
+                    row.phase,
+                    JobRowPhase::Completed
+                        | JobRowPhase::Skipped
+                        | JobRowPhase::SkippedRemoteExisting
+                )
+            })
             .count()
     }
 
@@ -1229,6 +1299,7 @@ impl ObjPortApp {
                     row.phase,
                     JobRowPhase::Completed
                         | JobRowPhase::Skipped
+                        | JobRowPhase::SkippedRemoteExisting
                         | JobRowPhase::Failed
                         | JobRowPhase::Conflict
                         | JobRowPhase::Attention
@@ -1267,7 +1338,12 @@ impl ObjPortApp {
         }
         self.job_rows.retain(|row| {
             row.id.0 != usize::MAX
-                || !matches!(row.phase, JobRowPhase::Completed | JobRowPhase::Skipped)
+                || !matches!(
+                    row.phase,
+                    JobRowPhase::Completed
+                        | JobRowPhase::Skipped
+                        | JobRowPhase::SkippedRemoteExisting
+                )
         });
         cx.notify();
     }
@@ -2283,5 +2359,58 @@ mod hidden_target_tests {
                     .contains_key(" album/arrived-later.bin"));
                 assert!(b.keys.lock().unwrap().contains_key(" album/original.bin"));
             });
+    }
+}
+
+#[cfg(test)]
+mod skip_review_tests {
+    use super::{SkipReviewList, SkipReviewRow};
+    use crate::jobs::{JobId, RemoteExistingDetails};
+
+    fn row(job: u64, key: &str, last_modified: Option<&str>) -> SkipReviewRow {
+        SkipReviewRow {
+            slot: 0,
+            job: JobId(job),
+            key: key.to_owned(),
+            local_path: Some(format!("/tmp/{key}")),
+            local_size: 42,
+            remote: RemoteExistingDetails {
+                size: Some(7),
+                storage_class: Some(objport_core::StorageClass::Standard),
+                last_modified: last_modified.map(str::to_owned),
+            },
+        }
+    }
+
+    #[test]
+    fn skip_review_is_transient_and_confirms_single_bulk_and_readds_on_reupload() {
+        let mut list = SkipReviewList::default();
+        assert!(list.is_empty());
+
+        list.push(row(1, "photos/a.raw", Some("2024-01-01T00:00:00Z")));
+        list.push(row(2, "photos/b.raw", None));
+        // A repeated event for the same (slot, job) never duplicates the row.
+        list.push(row(1, "photos/a.raw", Some("2024-01-01T00:00:00Z")));
+        assert_eq!(list.len(), 2);
+
+        // Per-item confirmation dismisses exactly one entry.
+        assert!(list.confirm(0, JobId(1)));
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.rows()[0].key, "photos/b.raw");
+        assert_eq!(
+            list.rows()[0].remote.last_modified,
+            None,
+            "an unknown remote field is kept unknown instead of guessed"
+        );
+        assert!(!list.confirm(0, JobId(1)), "a dismissed entry is gone");
+
+        // Selection/select-all bulk confirmation dismisses the rest.
+        list.push(row(1, "photos/a.raw", None));
+        assert_eq!(list.confirm_all(), 2);
+        assert!(list.is_empty());
+
+        // Nothing is persisted: a re-upload may add the same key again.
+        list.push(row(1, "photos/a.raw", None));
+        assert_eq!(list.len(), 1);
     }
 }
