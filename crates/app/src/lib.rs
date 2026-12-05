@@ -9,6 +9,9 @@
 //! The public surface is documented at the module level; individual fields
 //! follow their type documentation.
 #![allow(missing_docs)]
+// A dropped listing request leaves its folder loading forever; see
+// `BrowserState::open_tree_node`.
+#![deny(unused_must_use)]
 
 // The developer demo is compiled only in debug builds. Enabling the feature in
 // a release profile is a configuration error rather than a silently shipped

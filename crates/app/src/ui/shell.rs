@@ -774,9 +774,13 @@ impl ObjPortApp {
     }
 
     pub(crate) fn activate_folder(&mut self, folder: FolderId, cx: &mut Context<Self>) {
+        let open = self.browser.open_folder(folder);
+        self.show_opened_tab(open, cx);
+    }
+
+    fn show_opened_tab(&mut self, open: crate::browser_state::OpenTab, cx: &mut Context<Self>) {
         self.favorites_view = false;
         self.show_fragments = false;
-        let open = self.browser.open_folder(folder);
         self.filter_sync_needed = true;
         if let Some(job) = open.list {
             self.load_list_job(job, cx);
@@ -860,20 +864,10 @@ impl ObjPortApp {
                     }
                 }
             }
-            TreeNodeId::Bucket(bucket) => {
-                let expanded = !row.expanded;
-                self.browser.set_bucket_expanded(bucket, expanded);
-                let job = self
-                    .browser
-                    .ensure_folder_listing(&FolderId::root(bucket.clone()));
-                if let Some(job) = job {
-                    self.load_list_job(job, cx);
+            TreeNodeId::Bucket(_) | TreeNodeId::Folder(_) => {
+                if let Some(open) = self.browser.open_tree_node(row) {
+                    self.show_opened_tab(open, cx);
                 }
-                self.activate_folder(FolderId::root(bucket.clone()), cx);
-            }
-            TreeNodeId::Folder(folder) => {
-                self.browser.set_folder_expanded(folder, true);
-                self.activate_folder(folder.clone(), cx);
             }
         }
         cx.notify();
@@ -2263,7 +2257,7 @@ mod hidden_target_tests {
                     async move { freeze_keys(a.as_ref(), rows).await }
                 });
                 started_rx.recv().await.unwrap();
-                browser.open_folder(FolderId::root(bucket_b.clone()));
+                let _ = browser.open_folder(FolderId::root(bucket_b.clone()));
                 a.insert(" album/arrived-later.bin");
                 resume_tx.send(()).await.unwrap();
                 let keys = scan.await.unwrap().unwrap();

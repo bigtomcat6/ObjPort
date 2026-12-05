@@ -440,7 +440,7 @@ fn tabs_keep_independent_selection_and_filter() {
     assert_eq!(state.filter(), "file");
     assert_eq!(state.rows().len(), 1);
 
-    state.open_folder(folder("B/"));
+    let _ = state.open_folder(folder("B/"));
     assert_eq!(state.selection_count(), 0);
     state.select_row(&RowId::Object("B/file.bin".to_owned()), SelectMode::Toggle);
     assert_eq!(state.selection_count(), 1);
@@ -580,7 +580,7 @@ fn visible_archive_heads_are_bounded_cached_and_skipped_when_list_has_restore() 
         ),
     ];
     assert!(state.apply_list_page(&root_job, Ok(page(objects, &[], None))));
-    state.open_folder(root);
+    let _ = state.open_folder(root);
 
     state.schedule_visible_archive_heads(0..7);
     let first = state.take_head_jobs();
@@ -653,7 +653,7 @@ fn selection_details_head_and_mutation_invalidation() {
     let object = archive_entry("IMG_2.ARW", "e2");
     let key = object.key.clone();
     assert!(state.apply_list_page(&root_job, Ok(page(vec![object], &[], None))));
-    state.open_folder(root.clone());
+    let _ = state.open_folder(root.clone());
     state.select_row(&RowId::Object("IMG_2.ARW".to_owned()), SelectMode::Replace);
 
     assert!(
@@ -714,4 +714,78 @@ fn selection_details_head_and_mutation_invalidation() {
     ));
     let job = state.ensure_folder_listing(&root).expect("reload");
     assert!(state.apply_list_page(&job, Ok(page(vec![], &[], None))));
+}
+
+fn tree_row(state: &BrowserState, id: &TreeNodeId) -> TreeRow {
+    state
+        .tree_rows()
+        .into_iter()
+        .find(|row| &row.id == id)
+        .expect("tree row")
+}
+
+/// Regression: clicking a collapsed bucket's label used to expand it (which
+/// starts the root listing), drop that request, and then find nothing left to
+/// send, so the bucket showed "Loading objects…" forever.
+#[test]
+fn clicking_a_bucket_label_returns_the_listing_it_starts() {
+    let mut state = startup();
+    state.set_connection_expanded(&connection(), true);
+    let root = FolderId::root(bucket());
+    let bucket_id = TreeNodeId::Bucket(bucket());
+    assert!(state
+        .open_tree_node(&tree_row(&state, &TreeNodeId::Connection(connection())))
+        .is_none());
+
+    let open = state
+        .open_tree_node(&tree_row(&state, &bucket_id))
+        .expect("bucket row opens a tab");
+    let job = open.list.expect("the only root listing request");
+    assert_eq!(job.folder, root);
+    assert_eq!(state.active_folder(), Some(&root));
+    assert!(tree_row(&state, &bucket_id).expanded);
+    assert!(state.folder_loading(&root));
+
+    assert!(state.apply_list_page(
+        &job,
+        Ok(page(vec![archive_entry("a.ARW", "e1")], &["RAW/"], None))
+    ));
+    assert!(!state.folder_loading(&root));
+    assert!(!tree_row(&state, &bucket_id).loading);
+    assert_eq!(state.rows().len(), 2);
+
+    // A loaded bucket: a second click collapses it and needs no new request.
+    let again = state
+        .open_tree_node(&tree_row(&state, &bucket_id))
+        .expect("bucket row opens a tab");
+    assert_eq!(again.list, None);
+    assert_eq!(again.tab, open.tab);
+    assert!(!tree_row(&state, &bucket_id).expanded);
+    assert!(!state.folder_loading(&root));
+}
+
+#[test]
+fn clicking_a_folder_label_returns_the_listing_it_starts() {
+    let mut state = startup();
+    state.set_connection_expanded(&connection(), true);
+    let root_job = state
+        .set_bucket_expanded(&bucket(), true)
+        .expect("root listing");
+    assert!(state.apply_list_page(&root_job, Ok(page(vec![], &["RAW/"], None))));
+    let raw = folder("RAW/");
+
+    let open = state
+        .open_tree_node(&tree_row(&state, &TreeNodeId::Folder(raw.clone())))
+        .expect("folder row opens a tab");
+    let job = open.list.expect("the only folder listing request");
+    assert_eq!(job.folder, raw);
+    assert_eq!(state.active_folder(), Some(&raw));
+    assert!(state.folder_loading(&raw));
+
+    assert!(state.apply_list_page(
+        &job,
+        Ok(page(vec![archive_entry("RAW/b.ARW", "e2")], &[], None))
+    ));
+    assert!(!state.folder_loading(&raw));
+    assert_eq!(state.rows().len(), 1);
 }
