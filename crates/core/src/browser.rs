@@ -142,6 +142,7 @@ impl ObjectDetails {
             sha256: self.sha256.clone(),
             crc64_xz: self.crc64_xz.clone(),
             attempt_token: None,
+            last_modified: self.last_modified.clone(),
         }
     }
 }

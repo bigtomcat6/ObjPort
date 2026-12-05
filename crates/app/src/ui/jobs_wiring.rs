@@ -21,7 +21,9 @@ use crate::ui::dialogs::{
     ChangeClassDialogRequest, DownloadDialogOutcome, DownloadDialogRequest, UploadDialogOutcome,
     UploadDialogRequest, UploadTarget,
 };
-use crate::ui::shell::{JobRow, JobRowPhase, ObjPortApp, PendingModal, ToastLevel};
+use crate::ui::shell::{
+    JobRow, JobRowPhase, ObjPortApp, PendingModal, ToastLevel, UploadBatchSkips,
+};
 
 impl ObjPortApp {
     /// The queue for the active bucket, created on demand. A queue is
@@ -124,9 +126,15 @@ impl ObjPortApp {
 
     fn apply_job_event(&mut self, slot: usize, event: JobEvent) {
         match event {
-            JobEvent::JobAdded(snapshot)
-            | JobEvent::JobUpdated(snapshot)
-            | JobEvent::JobFinished(snapshot) => {
+            JobEvent::JobAdded(snapshot) | JobEvent::JobUpdated(snapshot) => {
+                self.replace_job_row(slot, snapshot);
+            }
+            JobEvent::JobFinished(snapshot) => {
+                if snapshot.phase == JobPhase::SkippedRemoteExisting {
+                    for batch in &mut self.upload_batch_skips {
+                        batch.record_skip(slot, snapshot.id);
+                    }
+                }
                 self.replace_job_row(slot, snapshot);
             }
             JobEvent::JobRemoved(id) => {
@@ -285,6 +293,16 @@ impl ObjPortApp {
         };
         match queue.enqueue_upload(batch) {
             Ok(submission) => {
+                if !submission.job_ids.is_empty() {
+                    if let Some(slot) = self
+                        .job_queues
+                        .iter()
+                        .position(|slot| Arc::ptr_eq(&slot.queue, &queue))
+                    {
+                        self.upload_batch_skips
+                            .push(UploadBatchSkips::new(slot, &submission.job_ids));
+                    }
+                }
                 self.set_toast(
                     ToastLevel::Info,
                     format!(
@@ -644,11 +662,6 @@ impl ObjPortApp {
     /// statistics and never contacts storage: the upload was already skipped.
     pub(crate) fn confirm_skip_review(&mut self, slot: usize, job: crate::jobs::JobId) {
         let _ = self.skip_reviews.confirm(slot, job);
-    }
-
-    /// Acknowledge every pending skip review row (selection/select-all bulk).
-    pub(crate) fn confirm_all_skip_reviews(&mut self) {
-        let _ = self.skip_reviews.confirm_all();
     }
 }
 

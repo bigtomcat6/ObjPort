@@ -228,6 +228,30 @@ pub struct HeadObject {
     pub sha256: Option<Checksum>,
     pub crc64_xz: Option<Checksum>,
     pub attempt_token: Option<String>,
+    /// Read-only HEAD metadata for diagnostics and the remote-existing review.
+    /// It never participates in ownership or integrity verification.
+    #[serde(default)]
+    pub last_modified: Option<String>,
+}
+
+/// The read-only HEAD fields carried with a remote-existing collision outcome.
+/// Every field is optional: an adapter that cannot report one leaves it
+/// unknown, and no value is guessed.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteHeadDetails {
+    pub size: Option<u64>,
+    pub storage_class: Option<StorageClass>,
+    pub last_modified: Option<String>,
+}
+
+impl RemoteHeadDetails {
+    pub fn from_head(head: &HeadObject) -> Self {
+        Self {
+            size: Some(head.size),
+            storage_class: Some(head.class),
+            last_modified: head.last_modified.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

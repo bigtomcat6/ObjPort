@@ -200,6 +200,7 @@ impl OssStorage {
             sha256,
             crc64_xz,
             attempt_token,
+            last_modified: response.last_modified.clone(),
         })
     }
 

@@ -237,12 +237,9 @@ pub struct UploadBatch {
     pub entries: Vec<UploadEntry>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RemoteExistingDetails {
-    pub size: Option<u64>,
-    pub storage_class: Option<StorageClass>,
-    pub last_modified: Option<String>,
-}
+/// Read-only HEAD fields carried by the core skip outcome. Every field is
+/// optional; an adapter that cannot report one leaves it unknown.
+pub type RemoteExistingDetails = objport_core::RemoteHeadDetails;
 
 /// One transient transfer-panel review row for a key skipped because it
 /// already exists remotely. It is never persisted; a re-upload may add it
@@ -1258,7 +1255,7 @@ async fn run_one(
     });
     let result = match spec {
         JobSpec::Upload(spec) => {
-            crate::jobs::upload::run_upload(state.clone(), engine, storage.clone(), id, spec).await
+            crate::jobs::upload::run_upload(state.clone(), engine, id, spec).await
         }
         JobSpec::Download(spec) => {
             crate::jobs::download::run_download(state.clone(), storage.clone(), id, spec).await

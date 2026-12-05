@@ -21,22 +21,20 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use objport_core::browser::BrowseStorageHandle;
-use objport_core::engine::{UploadMode, UploadOptions};
+use objport_core::engine::{is_legacy_collision_failure, UploadMode, UploadOptions};
 use objport_core::{
     AmbiguousStage, Error as CoreError, ErrorKind, Event as CoreEvent, ObjectKey, ObjectStatus,
     SelectedFile, TransitionOutcome, UploadReport,
 };
 
 use crate::jobs::queue::{
-    update_bytes, JobEvent, JobFailure, JobId, JobPhase, RemoteExistingDetails,
-    RemoteExistingReview, SharedState, UploadLifecycle, UploadSpec,
+    update_bytes, JobEvent, JobFailure, JobId, JobPhase, RemoteExistingReview, SharedState,
+    UploadLifecycle, UploadSpec,
 };
 
 pub(crate) async fn run_upload(
     state: Arc<SharedState>,
     engine: Option<Arc<objport_core::Engine>>,
-    storage: BrowseStorageHandle,
     id: JobId,
     spec: UploadSpec,
 ) -> Result<(), JobFailure> {
@@ -87,6 +85,14 @@ pub(crate) async fn run_upload(
         job.message = format!("Durable status: {}", snapshot.status.as_str());
     });
     match snapshot.status {
+        ObjectStatus::Failed
+            if snapshot
+                .last_error
+                .as_deref()
+                .is_some_and(|message| is_legacy_collision_failure(&key, message)) =>
+        {
+            // Core must HEAD before touching the legacy tracked attempt.
+        }
         ObjectStatus::Failed | ObjectStatus::Aborted => {
             engine.restart_key(&key).await.map_err(|error| {
                 JobFailure::failed(format!(
@@ -205,14 +211,26 @@ pub(crate) async fn run_upload(
         .unwrap_or(&snapshot.source_path)
         .display()
         .to_string();
-    let local_size = snapshot.fingerprint.size.max(spec.entry.size_bytes);
+    // Report the file's actual current size, not a stale durable fingerprint:
+    // a shrunk source must not show its old larger size. The core plan reads
+    // the same current metadata when it restarts or begins an attempt.
+    let local_size = std::fs::metadata(
+        spec.entry
+            .source_path
+            .as_ref()
+            .unwrap_or(&snapshot.source_path),
+    )
+    .map(|metadata| metadata.len())
+    .unwrap_or(snapshot.fingerprint.size);
     let listener = start_event_listener(state.clone(), engine.clone(), id, key.clone());
     let result = engine.upload_key_with_options(&key, options).await;
     listener.abort();
     match result {
         Ok(report) => finish_report(state, id, &key, report),
-        Err(CoreError::SkippedRemoteExisting(message)) => {
-            let details = remote_existing_details(&engine, &storage, &key).await;
+        Err(CoreError::SkippedRemoteExisting { message, details }) => {
+            // The core HEAD that detected the collision supplies the remote
+            // fields; the app never re-HEADs this key. Unknown fields stay
+            // unknown and never change the terminal skip.
             state.emit(JobEvent::RemoteExistingReview(RemoteExistingReview {
                 job: id,
                 key: key.as_str().to_owned(),
@@ -225,32 +243,6 @@ pub(crate) async fn run_upload(
         }
         Err(error) => Err(map_engine_failure(&state, id, &key, error)),
     }
-}
-
-/// Best-effort remote HEAD for the review row. The browse adapter can report
-/// the last-modified time; the engine HEAD is the fallback and leaves fields it
-/// does not expose as unknown. A failed HEAD never changes the skip outcome.
-async fn remote_existing_details(
-    engine: &objport_core::Engine,
-    storage: &BrowseStorageHandle,
-    key: &ObjectKey,
-) -> RemoteExistingDetails {
-    let mut details = RemoteExistingDetails {
-        size: None,
-        storage_class: None,
-        last_modified: None,
-    };
-    if let Ok(object) = storage.head_details(key).await {
-        details.size = Some(object.size);
-        details.storage_class = Some(object.storage_class);
-        details.last_modified = object.last_modified;
-        return details;
-    }
-    if let Ok(Some(head)) = engine.head(key).await {
-        details.size = Some(head.size);
-        details.storage_class = Some(head.class);
-    }
-    details
 }
 
 fn register_selected(engine: &objport_core::Engine, spec: &UploadSpec) -> Result<(), JobFailure> {

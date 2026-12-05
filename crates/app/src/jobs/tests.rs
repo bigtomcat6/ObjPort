@@ -276,6 +276,7 @@ impl Storage for FakeBrowser {
             sha256: Some(object.metadata.sha256.clone()),
             crc64_xz: Some(Checksum::crc64_xz(&object.data)),
             attempt_token: Some(object.metadata.attempt_token.clone()),
+            last_modified: None,
         })
     }
 
@@ -1434,6 +1435,106 @@ fn upload_remote_existing_is_a_separate_terminal_tally_with_review_and_no_retry(
 }
 
 #[test]
+fn upload_reopens_legacy_complete_collision_before_trying_abort() {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = FakeStorage::new().handle();
+    let engine = engine_for(storage.clone(), temp.path());
+    let source = temp.path().join("source");
+    write_raw(&source, "a.raw", b"local bytes");
+    let planner = ScanPlanner::new(["raw"]).unwrap();
+    let key = engine.scan(&planner, &source, "photos/2024").unwrap().keys[0].clone();
+    storage.configure(|behavior| behavior.collide_at_complete = true);
+    run(engine.upload_key(&key)).unwrap_err();
+    let before = engine.snapshot_key(&key).unwrap().unwrap();
+    assert_eq!(before.parts_uploaded, 1);
+    let token = before.attempt_token.unwrap();
+    drop(engine);
+
+    // The pre-feature engine's outer fail_terminal overwrote the short-lived
+    // "Complete rejected:" message with the Display of Error::Storage.
+    let path = temp.path().join("manifest.sqlite");
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let legacy_error = format!("storage error: object already exists: {key}");
+    assert_eq!(
+        db.execute(
+            "UPDATE objects SET status = 'failed', last_error = ?1 WHERE attempt_token = ?2",
+            rusqlite::params![legacy_error, token],
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE attempts SET status = 'failed' WHERE token = ?1",
+            [&token]
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+
+    storage.configure(|behavior| {
+        behavior.collide_at_complete = false;
+        behavior.deny_abort = true;
+    });
+    let engine = engine_for(storage.clone(), temp.path());
+    let queue = queue_with(FakeBrowser::new().handle(), Some(engine.clone()));
+    let submit = || {
+        let id = queue
+            .enqueue_upload(crate::jobs::UploadBatch {
+                scope: queue.scope_stamp(),
+                lifecycle: crate::jobs::UploadLifecycle::Standard,
+                entries: vec![crate::jobs::UploadEntry::new(key.clone(), 11)],
+            })
+            .unwrap()
+            .job_ids[0];
+        wait_for_job(&queue, id, Duration::from_secs(5)).unwrap()
+    };
+
+    let heads = storage.head_count();
+    let job = submit();
+    assert_eq!(
+        job.phase,
+        JobPhase::SkippedRemoteExisting,
+        "{}",
+        job.message
+    );
+    assert_eq!(storage.head_count(), heads + 1);
+    assert_eq!(storage.abort_count(), 0);
+    assert_eq!(storage.complete_count(), 1);
+    let skipped = engine.snapshot_key(&key).unwrap().unwrap();
+    assert_eq!(
+        skipped.status,
+        objport_core::ObjectStatus::SkippedRemoteExisting
+    );
+    assert_eq!(skipped.attempt_token.as_deref(), Some(token.as_str()));
+    assert_eq!(skipped.parts_uploaded, 1);
+
+    storage.remove_object(key.as_str());
+    let denied = submit();
+    assert_eq!(denied.phase, JobPhase::Failed, "{}", denied.message);
+    assert!(
+        denied.message.contains("abort denied"),
+        "{}",
+        denied.message
+    );
+    assert_eq!(storage.abort_count(), 1);
+    assert_eq!(storage.complete_count(), 1);
+    assert_eq!(engine.snapshot_key(&key).unwrap().unwrap(), skipped);
+    assert!(skipped.upload_id.is_some());
+
+    storage.configure(|behavior| behavior.deny_abort = false);
+    let uploaded = submit();
+    assert_eq!(uploaded.phase, JobPhase::Completed, "{}", uploaded.message);
+    let verified = engine.snapshot_key(&key).unwrap().unwrap();
+    assert_eq!(verified.status, objport_core::ObjectStatus::Verified);
+    assert_ne!(verified.attempt_token.as_deref(), Some(token.as_str()));
+    assert_eq!(storage.abort_count(), 2);
+    assert_eq!(storage.complete_count(), 2);
+    queue.shutdown();
+}
+
+#[test]
 fn upload_remote_existing_review_keeps_unknown_fields_as_unknown() {
     let temp = tempfile::tempdir().unwrap();
     let storage = FakeStorage::new().handle();
@@ -1444,9 +1545,10 @@ fn upload_remote_existing_review_keeps_unknown_fields_as_unknown() {
     let report = engine.scan(&planner, &source, "photos/2024").unwrap();
     let key = report.keys[0].clone();
     storage.inject_foreign(key.as_str(), b"remote bytes");
-    // Deliberately do not seed the browse fake: head_details fails and the
-    // engine HEAD fallback cannot report a last-modified time.
+    storage.omit_last_modified(key.as_str());
+    // A different browse response must not replace the collision HEAD.
     let browser = FakeBrowser::new().handle();
+    browser.put(key.as_str(), b"different size", StorageClass::Ia);
     let queue = queue_with(browser.clone(), Some(engine.clone()));
     let events = queue.events();
     let id = queue
@@ -1473,6 +1575,11 @@ fn upload_remote_existing_review_keeps_unknown_fields_as_unknown() {
     let review = review.expect("a skip must publish a review row");
     assert_eq!(review.remote.size, Some(b"remote bytes".len() as u64));
     assert_eq!(review.remote.storage_class, Some(StorageClass::Standard));
+    assert_eq!(
+        storage.head_count(),
+        0,
+        "no extra engine HEAD after preflight"
+    );
     assert_eq!(
         review.remote.last_modified, None,
         "a field the adapter cannot report stays unknown instead of being guessed"

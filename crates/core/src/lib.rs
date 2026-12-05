@@ -51,7 +51,7 @@ pub use storage::{
     AbortRequest, CompleteRequest, CompletedMultipart, CreateEligibility, ExistingObject,
     HeadObject, HeadRequest, InitiateRequest, InitiateResult, ListPartsPage, ListPartsRequest,
     ManualCopyCheck, ManualCopyCheckRequest, ManualCopyRequest, ManualCopyResult, ObjectIdentity,
-    ObjectKey, PartInfo, PortableMetadata, PrepareRequest, PreparedCreate, Storage,
-    StorageCapabilities, StorageClass, StorageError, StorageHandle, Target, TransitionCapability,
-    TransitionRequest, TransitionResult, UploadPartRequest, UploadedPart,
+    ObjectKey, PartInfo, PortableMetadata, PrepareRequest, PreparedCreate, RemoteHeadDetails,
+    Storage, StorageCapabilities, StorageClass, StorageError, StorageHandle, Target,
+    TransitionCapability, TransitionRequest, TransitionResult, UploadPartRequest, UploadedPart,
 };

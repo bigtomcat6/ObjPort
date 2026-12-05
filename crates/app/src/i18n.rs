@@ -430,7 +430,9 @@ mod tests {
             "panel.skipReviewLastModified",
             "panel.skipReviewUnknown",
             "panel.skipReviewConfirm",
-            "panel.skipReviewConfirmAll",
+            "panel.skipReviewSelectAll",
+            "panel.skipReviewConfirmSelected",
+            "panel.uploadBatchRemoteSkips",
             "panel.skipReviewIntro",
             "upload.duplicateScopeNote",
         ] {

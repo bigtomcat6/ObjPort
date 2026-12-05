@@ -8,7 +8,7 @@
 //! request runs on a Tokio runtime and the result is fed back into the
 //! browser state on the GPUI foreground thread.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -174,6 +174,7 @@ pub struct ObjPortApp {
     /// Transient per-session review rows for uploads skipped because the
     /// remote key already exists. Never persisted; a re-upload may add again.
     pub(crate) skip_reviews: SkipReviewList,
+    pub(crate) upload_batch_skips: Vec<UploadBatchSkips>,
     pub(crate) footer_account: Option<String>,
     pub(crate) footer_bucket: Option<String>,
     pub(crate) footer_policy: Option<String>,
@@ -291,6 +292,7 @@ pub(crate) struct SkipReviewRow {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SkipReviewList {
     rows: Vec<SkipReviewRow>,
+    selected: HashSet<(usize, crate::jobs::JobId)>,
 }
 
 impl SkipReviewList {
@@ -305,18 +307,37 @@ impl SkipReviewList {
     }
 
     pub(crate) fn confirm(&mut self, slot: usize, job: crate::jobs::JobId) -> bool {
+        self.selected.remove(&(slot, job));
         let before = self.rows.len();
         self.rows
             .retain(|row| !(row.slot == slot && row.job == job));
         self.rows.len() != before
     }
 
-    /// Bulk confirmation for selection/select-all. Returns how many entries
-    /// were dismissed; nothing else changes.
-    pub(crate) fn confirm_all(&mut self) -> usize {
-        let removed = self.rows.len();
-        self.rows.clear();
-        removed
+    pub(crate) fn set_selected(&mut self, id: (usize, crate::jobs::JobId), selected: bool) {
+        if selected {
+            self.selected.insert(id);
+        } else {
+            self.selected.remove(&id);
+        }
+    }
+
+    pub(crate) fn is_selected(&self, id: (usize, crate::jobs::JobId)) -> bool {
+        self.selected.contains(&id)
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    pub(crate) fn select_all(&mut self) {
+        self.selected = self.rows.iter().map(|row| (row.slot, row.job)).collect();
+    }
+
+    pub(crate) fn confirm_selected(&mut self) {
+        self.rows
+            .retain(|row| !self.selected.contains(&(row.slot, row.job)));
+        self.selected.clear();
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -329,6 +350,31 @@ impl SkipReviewList {
 
     pub(crate) fn rows(&self) -> &[SkipReviewRow] {
         &self.rows
+    }
+}
+
+/// Session tally from terminal queue events, independent of pending review.
+pub(crate) struct UploadBatchSkips {
+    slot: usize,
+    not_counted: HashSet<crate::jobs::JobId>,
+    pub(crate) total: usize,
+    pub(crate) skipped: usize,
+}
+
+impl UploadBatchSkips {
+    pub(crate) fn new(slot: usize, jobs: &[crate::jobs::JobId]) -> Self {
+        Self {
+            slot,
+            not_counted: jobs.iter().copied().collect(),
+            total: jobs.len(),
+            skipped: 0,
+        }
+    }
+
+    pub(crate) fn record_skip(&mut self, slot: usize, job: crate::jobs::JobId) {
+        if self.slot == slot && self.not_counted.remove(&job) {
+            self.skipped += 1;
+        }
     }
 }
 
@@ -562,6 +608,7 @@ impl ObjPortApp {
             show_fragments: false,
             demo_notice: seed.demo_notice,
             skip_reviews: SkipReviewList::default(),
+            upload_batch_skips: Vec::new(),
             footer_account: seed.footer_account,
             footer_bucket: seed.footer_bucket,
             footer_policy: seed.footer_policy,
@@ -2389,7 +2436,7 @@ mod hidden_target_tests {
 
 #[cfg(test)]
 mod skip_review_tests {
-    use super::{SkipReviewList, SkipReviewRow};
+    use super::{SkipReviewList, SkipReviewRow, UploadBatchSkips};
     use crate::jobs::{JobId, RemoteExistingDetails};
 
     fn row(job: u64, key: &str, last_modified: Option<&str>) -> SkipReviewRow {
@@ -2408,7 +2455,7 @@ mod skip_review_tests {
     }
 
     #[test]
-    fn skip_review_is_transient_and_confirms_single_bulk_and_readds_on_reupload() {
+    fn skip_review_confirms_one_row_and_readds_on_reupload() {
         let mut list = SkipReviewList::default();
         assert!(list.is_empty());
 
@@ -2429,14 +2476,46 @@ mod skip_review_tests {
         );
         assert!(!list.confirm(0, JobId(1)), "a dismissed entry is gone");
 
-        // Selection/select-all bulk confirmation dismisses the rest.
-        list.push(row(1, "photos/a.raw", None));
-        assert_eq!(list.confirm_all(), 2);
-        assert!(list.is_empty());
-
         // Nothing is persisted: a re-upload may add the same key again.
+        list.push(row(3, "photos/a.raw", None));
+        assert_eq!(list.len(), 2);
+    }
+
+    #[test]
+    fn confirm_selected_leaves_unselected_and_newly_delivered_rows() {
+        let mut list = SkipReviewList::default();
         list.push(row(1, "photos/a.raw", None));
+        list.push(row(2, "photos/b.raw", None));
+        list.set_selected((0, JobId(2)), true);
+        list.confirm_selected();
+        assert_eq!(list.rows()[0].job, JobId(1));
         assert_eq!(list.len(), 1);
+        assert!(!list.has_selection());
+
+        list.select_all();
+        list.push(row(3, "photos/new.raw", None));
+        list.confirm_selected();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list.rows()[0].job, JobId(3));
+        assert!(!list.has_selection());
+    }
+
+    #[test]
+    fn all_skipped_batch_counts_by_submitted_job_id_not_pending_review() {
+        let mut first = UploadBatchSkips::new(0, &[JobId(1), JobId(2)]);
+        let mut second = UploadBatchSkips::new(1, &[JobId(1), JobId(2)]);
+        let mut list = SkipReviewList::default();
+        for job in [JobId(1), JobId(2), JobId(2)] {
+            first.record_skip(0, job);
+            second.record_skip(0, job);
+            list.push(row(job.0, "a.raw", None));
+        }
+        second.record_skip(1, JobId(100));
+        list.select_all();
+        list.confirm_selected();
+        assert!(list.is_empty());
+        assert_eq!((first.skipped, first.total), (2, 2));
+        assert_eq!((second.skipped, second.total), (0, 2));
     }
 }
 

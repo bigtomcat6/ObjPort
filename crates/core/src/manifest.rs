@@ -678,24 +678,23 @@ impl Manifest {
     /// Record a terminal "skipped because the remote key already exists" row.
     ///
     /// This is deliberately not `Failed` and not `Verified`: nothing was
-    /// written and no ownership is claimed. When `completion_rejected` is set,
+    /// written and no ownership is claimed. When a `rejected_token` is given,
     /// the durable attempt is moved from `CompleteUncertain` back to
     /// `ReadyToComplete` in the same transaction, because an explicit
     /// `FileAlreadyExists` answer proves the completion was not applied. That
-    /// keeps the multipart upload abortable and resumable without losing part
+    /// keeps the multipart upload abortable without losing part
     /// receipts.
     pub(crate) fn mark_skipped_remote_existing(
         &self,
         scope: &str,
         key: &ObjectKey,
-        token: Option<&str>,
-        completion_rejected: bool,
+        rejected_token: Option<&str>,
         message: &str,
     ) -> Result<()> {
         let mut conn = self.connection()?;
         let tx = conn.transaction()?;
         let now = now_millis()?;
-        if let (Some(token), true) = (token, completion_rejected) {
+        if let Some(token) = rejected_token {
             tx.execute(
                 "UPDATE attempts SET status = ?2, updated_at_ms = ?3
                  WHERE token = ?1 AND status = 'complete_uncertain'",

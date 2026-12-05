@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-use crate::storage::StorageError;
+use crate::storage::{RemoteHeadDetails, StorageError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -49,8 +49,11 @@ pub enum Error {
     /// The remote key already exists and is not this attempt's object. No
     /// bytes were written; the caller reports it as skipped, never as success
     /// or conflict.
-    #[error("{0}")]
-    SkippedRemoteExisting(String),
+    #[error("{message}")]
+    SkippedRemoteExisting {
+        message: String,
+        details: RemoteHeadDetails,
+    },
 }
 
 impl Error {
@@ -65,7 +68,7 @@ impl Error {
             Self::Ambiguous(_) => ErrorKind::Ambiguous,
             Self::Locked(_) => ErrorKind::Locked,
             Self::Database(_) => ErrorKind::Manifest,
-            Self::SkippedRemoteExisting(_) => ErrorKind::SkippedRemoteExisting,
+            Self::SkippedRemoteExisting { .. } => ErrorKind::SkippedRemoteExisting,
         }
     }
 

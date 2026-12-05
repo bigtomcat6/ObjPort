@@ -227,6 +227,7 @@ impl Storage for StallingBrowser {
             sha256: Some(Checksum::sha256(state.data.as_ref())),
             crc64_xz: Some(state.crc64_xz.clone()),
             attempt_token: None,
+            last_modified: None,
         })
     }
 

@@ -3986,6 +3986,7 @@ dependencies = [
  "gpui-component",
  "objport-core",
  "objport-oss",
+ "rusqlite",
  "security-framework",
  "serde",
  "serde_json",
