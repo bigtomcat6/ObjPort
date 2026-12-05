@@ -983,11 +983,13 @@ impl BrowserState {
     }
 
     /// Start (or retry) the first bucket discovery page.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn request_discovery(&mut self, connection: &ConnectionId) -> Option<BucketListJob> {
         self.request_bucket_page(connection, false)
     }
 
     /// Request the next discovery page; `None` when there is no next page.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn request_more_buckets(&mut self, connection: &ConnectionId) -> Option<BucketListJob> {
         self.request_bucket_page(connection, true)
     }
@@ -1092,6 +1094,7 @@ impl BrowserState {
         true
     }
 
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn set_bucket_expanded(&mut self, bucket: &BucketId, expanded: bool) -> Option<ListJob> {
         {
             let node = self
@@ -1108,6 +1111,7 @@ impl BrowserState {
         }
     }
 
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn set_folder_expanded(&mut self, folder: &FolderId, expanded: bool) -> Option<ListJob> {
         if expanded {
             // A folder that is not under a known bucket is not browsable.
@@ -1252,6 +1256,7 @@ impl BrowserState {
 
     /// Ensure the first page of a folder is loaded. Returns a job only when a
     /// request is actually needed. Re-expanding a loaded folder is free.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn ensure_folder_listing(&mut self, folder: &FolderId) -> Option<ListJob> {
         {
             let listing = self.folders.entry(folder.clone()).or_default();
@@ -1263,6 +1268,7 @@ impl BrowserState {
     }
 
     /// Request one more page of an already loaded folder.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn load_more(&mut self, folder: &FolderId) -> Option<ListJob> {
         let loaded_once = {
             let listing = self.folders.entry(folder.clone()).or_default();
@@ -1279,6 +1285,7 @@ impl BrowserState {
     }
 
     /// Drop all cached pages for a folder and start a fresh first page.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn refresh_folder(&mut self, folder: &FolderId) -> Option<ListJob> {
         self.folders.remove(folder);
         self.ensure_folder_listing(folder)
@@ -1378,6 +1385,7 @@ impl BrowserState {
     // Tabs
     // -----------------------------------------------------------------------
 
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn open_folder(&mut self, folder: FolderId) -> OpenTab {
         if let Some(index) = self.tabs.iter().position(|tab| tab.folder == folder) {
             let id = self.tabs[index].id;
@@ -1392,6 +1400,34 @@ impl BrowserState {
         self.reveal_in_tree(&folder);
         let list = self.ensure_folder_listing(&folder);
         OpenTab { tab: id, list }
+    }
+
+    /// Click on a bucket or folder row's label: a bucket row toggles its
+    /// expansion and a folder row expands, then the folder opens in a tab.
+    ///
+    /// Expanding can already start the folder's first page; that request is
+    /// returned here as `list`, because the later `open_folder` sees the folder
+    /// loading and creates none. Returns `None` for a connection row.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
+    pub fn open_tree_node(&mut self, row: &TreeRow) -> Option<OpenTab> {
+        let (folder, expand) = match &row.id {
+            TreeNodeId::Connection(_) => return None,
+            TreeNodeId::Bucket(bucket) => {
+                let folder = FolderId::root(bucket.clone());
+                let expand = self.set_bucket_expanded(bucket, !row.expanded);
+                (folder, expand)
+            }
+            TreeNodeId::Folder(folder) => (folder.clone(), self.set_folder_expanded(folder, true)),
+        };
+        let open = self.open_folder(folder);
+        debug_assert!(
+            expand.is_none() || open.list.is_none(),
+            "one folder listing must not start twice"
+        );
+        Some(OpenTab {
+            tab: open.tab,
+            list: expand.or(open.list),
+        })
     }
 
     fn reveal_in_tree(&mut self, folder: &FolderId) {
@@ -1775,6 +1811,7 @@ impl BrowserState {
 
     /// Page the parent folder for a breadcrumb menu. Index 0 uses bucket
     /// discovery instead, so it returns `None`; call `request_more_buckets`.
+    #[must_use = "the returned request is the only one created; drop it and the node stays loading forever"]
     pub fn load_crumb_more(&mut self, index: usize) -> Option<ListJob> {
         if index == 0 {
             return None;
