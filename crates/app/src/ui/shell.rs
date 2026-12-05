@@ -80,6 +80,15 @@ pub fn launch_shell(deps: ShellDeps) {
                 gpui_component::Theme::change(mode, None, cx);
             }
             install_bindings(cx);
+            // Closing the window drops the shell, its runtime and its job
+            // queues, and nothing can open it again. Quit instead of leaving a
+            // windowless process that the Dock icon cannot bring back.
+            cx.on_window_closed(|cx| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             open_window(deps, cx);
         });
 }
@@ -732,12 +741,25 @@ impl ObjPortApp {
         task
     }
 
+    /// Spawn a browse read whose output is the read's own result: a read that
+    /// panicked arrives as an error, so a view waiting on it always leaves its
+    /// loading state.
+    pub(crate) fn spawn_browse_read<T: Send + 'static>(
+        &mut self,
+        future: impl std::future::Future<Output = Result<T, objport_core::browser::BrowseError>>
+            + Send
+            + 'static,
+    ) -> impl std::future::Future<Output = Result<T, objport_core::browser::BrowseError>> {
+        let task = self.spawn_profile_read(future);
+        async move { joined_read(task.await) }
+    }
+
     pub(crate) fn load_bucket_page(&mut self, job: BucketListJob, cx: &mut Context<Self>) {
         let generation = self.profile_generation;
         let provider = self.provider.clone();
         let connection = job.connection.as_str().to_owned();
         let request = job.clone();
-        let read = self.spawn_profile_read(async move {
+        let read = self.spawn_browse_read(async move {
             match provider.discovery(&connection) {
                 Some(discovery) => fetch_bucket_page(discovery.as_ref(), &request).await,
                 None => Err(objport_core::browser::BrowseError::unsupported(
@@ -746,15 +768,14 @@ impl ObjPortApp {
             }
         });
         self.tasks.push(cx.spawn(async move |weak, cx| {
-            if let Ok(result) = read.await {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.profile_current(generation) {
-                        return;
-                    }
-                    this.browser.apply_bucket_page(&job, result);
-                    cx.notify();
-                });
-            }
+            let result = read.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.profile_current(generation) {
+                    return;
+                }
+                this.browser.apply_bucket_page(&job, result);
+                cx.notify();
+            });
         }));
     }
 
@@ -762,7 +783,7 @@ impl ObjPortApp {
         let generation = self.profile_generation;
         let provider = self.provider.clone();
         let request = job.clone();
-        let read = self.spawn_profile_read(async move {
+        let read = self.spawn_browse_read(async move {
             match super::session::resolve_bucket(provider.as_ref(), request.folder.bucket()) {
                 Some(storage) => fetch_list_page(storage.as_ref(), &request).await,
                 None => Err(objport_core::browser::BrowseError::unsupported(
@@ -771,16 +792,15 @@ impl ObjPortApp {
             }
         });
         self.tasks.push(cx.spawn(async move |weak, cx| {
-            if let Ok(result) = read.await {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.profile_current(generation) {
-                        return;
-                    }
-                    this.browser.apply_list_page(&job, result);
-                    this.after_list_change(cx);
-                    cx.notify();
-                });
-            }
+            let result = read.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.profile_current(generation) {
+                    return;
+                }
+                this.browser.apply_list_page(&job, result);
+                this.after_list_change(cx);
+                cx.notify();
+            });
         }));
     }
 
@@ -814,7 +834,7 @@ impl ObjPortApp {
         let generation = self.profile_generation;
         let provider = self.provider.clone();
         let request = job.clone();
-        let read = self.spawn_profile_read(async move {
+        let read = self.spawn_browse_read(async move {
             match super::session::resolve_bucket(provider.as_ref(), &request.bucket) {
                 Some(storage) => fetch_head_details(storage.as_ref(), &request).await,
                 None => Err(objport_core::browser::BrowseError::unsupported(
@@ -823,23 +843,26 @@ impl ObjPortApp {
             }
         });
         self.tasks.push(cx.spawn(async move |weak, cx| {
-            if let Ok(result) = read.await {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.profile_current(generation) {
-                        return;
-                    }
-                    this.browser.apply_head(&job, result);
-                    this.pump_head_jobs(cx);
-                    cx.notify();
-                });
-            }
+            let result = read.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.profile_current(generation) {
+                    return;
+                }
+                this.browser.apply_head(&job, result);
+                this.pump_head_jobs(cx);
+                cx.notify();
+            });
         }));
     }
 
     pub(crate) fn activate_folder(&mut self, folder: FolderId, cx: &mut Context<Self>) {
+        let open = self.browser.open_folder(folder);
+        self.show_opened_tab(open, cx);
+    }
+
+    fn show_opened_tab(&mut self, open: crate::browser_state::OpenTab, cx: &mut Context<Self>) {
         self.favorites_view = false;
         self.show_fragments = false;
-        let open = self.browser.open_folder(folder);
         self.filter_sync_needed = true;
         if let Some(job) = open.list {
             self.load_list_job(job, cx);
@@ -923,20 +946,10 @@ impl ObjPortApp {
                     }
                 }
             }
-            TreeNodeId::Bucket(bucket) => {
-                let expanded = !row.expanded;
-                self.browser.set_bucket_expanded(bucket, expanded);
-                let job = self
-                    .browser
-                    .ensure_folder_listing(&FolderId::root(bucket.clone()));
-                if let Some(job) = job {
-                    self.load_list_job(job, cx);
+            TreeNodeId::Bucket(_) | TreeNodeId::Folder(_) => {
+                if let Some(open) = self.browser.open_tree_node(row) {
+                    self.show_opened_tab(open, cx);
                 }
-                self.activate_folder(FolderId::root(bucket.clone()), cx);
-            }
-            TreeNodeId::Folder(folder) => {
-                self.browser.set_folder_expanded(folder, true);
-                self.activate_folder(folder.clone(), cx);
             }
         }
         cx.notify();
@@ -1224,37 +1237,36 @@ impl ObjPortApp {
         self.fragments.error = None;
         let generation = self.profile_generation;
         let read = self
-            .spawn_profile_read(async move { storage.list_fragments(&prefix, None, None).await });
+            .spawn_browse_read(async move { storage.list_fragments(&prefix, None, None).await });
         self.tasks.push(cx.spawn(async move |weak, cx| {
-            if let Ok(result) = read.await {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.profile_current(generation) || this.active_bucket() != Some(&bucket) {
-                        return;
+            let result = read.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.profile_current(generation) || this.active_bucket() != Some(&bucket) {
+                    return;
+                }
+                this.fragments.loading = false;
+                this.fragments.loaded = true;
+                match result {
+                    Ok(page) => {
+                        this.fragments.rows = page
+                            .fragments
+                            .into_iter()
+                            .map(|fragment| FragmentRow {
+                                key: fragment.key.as_str().to_owned(),
+                                upload_id: fragment.upload_id,
+                                initiated: fragment.initiated,
+                                class: fragment.storage_class.map(|class| class.to_string()),
+                                parts: None,
+                                bytes: None,
+                            })
+                            .collect();
                     }
-                    this.fragments.loading = false;
-                    this.fragments.loaded = true;
-                    match result {
-                        Ok(page) => {
-                            this.fragments.rows = page
-                                .fragments
-                                .into_iter()
-                                .map(|fragment| FragmentRow {
-                                    key: fragment.key.as_str().to_owned(),
-                                    upload_id: fragment.upload_id,
-                                    initiated: fragment.initiated,
-                                    class: fragment.storage_class.map(|class| class.to_string()),
-                                    parts: None,
-                                    bytes: None,
-                                })
-                                .collect();
-                        }
-                        Err(error) => {
-                            this.fragments.error = Some(error.to_string());
-                        }
+                    Err(error) => {
+                        this.fragments.error = Some(error.to_string());
                     }
-                    cx.notify();
-                });
-            }
+                }
+                cx.notify();
+            });
         }));
     }
 
@@ -1347,6 +1359,20 @@ impl ObjPortApp {
         });
         cx.notify();
     }
+}
+
+/// A background read's own result. A read that panicked becomes a failure, so
+/// its view leaves the loading state instead of waiting forever. An aborted
+/// read only happens on a profile change, and the caller's generation check
+/// discards it.
+pub(crate) fn joined_read<T>(
+    joined: Result<Result<T, objport_core::browser::BrowseError>, tokio::task::JoinError>,
+) -> Result<T, objport_core::browser::BrowseError> {
+    joined.unwrap_or_else(|_| {
+        Err(objport_core::browser::BrowseError::permanent(
+            "the background request stopped before it returned a result",
+        ))
+    })
 }
 
 fn spawn_on_runtime<T: Send + 'static>(
@@ -1475,7 +1501,7 @@ impl ObjPortApp {
             folder.prefix(),
             folder.bucket().region()
         );
-        let read = self.spawn_profile_read(async move {
+        let read = self.spawn_browse_read(async move {
             let mut keys = freeze_keys(storage.as_ref(), rows).await?;
             if restore {
                 keys.retain(|key| !key.as_str().ends_with('/'));
@@ -1488,35 +1514,34 @@ impl ObjPortApp {
             ))
         });
         self.tasks.push(cx.spawn(async move |weak, cx| {
-            if let Ok(result) = read.await {
-                let _ = weak.update(cx, |this, cx| {
-                    if !this.profile_current(generation) {
-                        return;
+            let result = read.await;
+            let _ = weak.update(cx, |this, cx| {
+                if !this.profile_current(generation) {
+                    return;
+                }
+                match result {
+                    Ok(target) if target.keys.is_empty() => {
+                        this.set_toast(ToastLevel::Info, tr(this.locale, "objects.empty"))
                     }
-                    match result {
-                        Ok(target) if target.keys.is_empty() => {
-                            this.set_toast(ToastLevel::Info, tr(this.locale, "objects.empty"))
-                        }
-                        Ok(target) if this.pending.is_none() => {
-                            this.pending = Some(if restore {
-                                PendingModal::ConfirmRestore {
-                                    target,
-                                    days: 7,
-                                    description,
-                                }
-                            } else {
-                                PendingModal::ConfirmDelete {
-                                    target,
-                                    description,
-                                }
-                            });
-                        }
-                        Ok(_) => {}
-                        Err(error) => this.set_toast(ToastLevel::Error, error.to_string()),
+                    Ok(target) if this.pending.is_none() => {
+                        this.pending = Some(if restore {
+                            PendingModal::ConfirmRestore {
+                                target,
+                                days: 7,
+                                description,
+                            }
+                        } else {
+                            PendingModal::ConfirmDelete {
+                                target,
+                                description,
+                            }
+                        });
                     }
-                    cx.notify();
-                });
-            }
+                    Ok(_) => {}
+                    Err(error) => this.set_toast(ToastLevel::Error, error.to_string()),
+                }
+                cx.notify();
+            });
         }));
     }
 
@@ -2339,7 +2364,7 @@ mod hidden_target_tests {
                     async move { freeze_keys(a.as_ref(), rows).await }
                 });
                 started_rx.recv().await.unwrap();
-                browser.open_folder(FolderId::root(bucket_b.clone()));
+                let _ = browser.open_folder(FolderId::root(bucket_b.clone()));
                 a.insert(" album/arrived-later.bin");
                 resume_tx.send(()).await.unwrap();
                 let keys = scan.await.unwrap().unwrap();
@@ -2412,5 +2437,57 @@ mod skip_review_tests {
         // Nothing is persisted: a re-upload may add the same key again.
         list.push(row(1, "photos/a.raw", None));
         assert_eq!(list.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod joined_read_tests {
+    use objport_core::browser::{BrowseErrorKind, DirectoryPage};
+
+    use super::joined_read;
+    use crate::browser_state::{BrowserState, BucketId, ConnectionId, FolderId};
+
+    /// A listing task that panicked used to be dropped without a result, so
+    /// its folder stayed on "Loading objects…" forever.
+    #[test]
+    fn a_panicked_listing_ends_loading_with_an_error() {
+        let connection = ConnectionId::new("c");
+        let mut browser = BrowserState::new();
+        browser.add_connection(connection.clone(), "test");
+        browser
+            .add_saved_bucket(&connection, "photos", "cn-shanghai")
+            .expect("saved bucket");
+        let root = FolderId::root(BucketId::new(connection, "photos", "cn-shanghai"));
+        let job = browser
+            .open_folder(root.clone())
+            .list
+            .expect("root listing");
+        assert!(browser.folder_loading(&root));
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let task = runtime.spawn(async {
+            if true {
+                panic!("listing parser bug");
+            }
+            Ok::<DirectoryPage, objport_core::browser::BrowseError>(DirectoryPage::default())
+        });
+        let joined = runtime.block_on(task);
+        assert!(joined.is_err());
+        let result = joined_read(joined);
+        assert_eq!(
+            result.as_ref().map_err(|error| error.kind.clone()).err(),
+            Some(BrowseErrorKind::Permanent)
+        );
+
+        assert!(browser.apply_list_page(&job, result));
+        assert!(!browser.folder_loading(&root));
+        assert_eq!(
+            browser
+                .folder_error(&root)
+                .map(|failure| failure.kind.clone()),
+            Some(BrowseErrorKind::Permanent)
+        );
     }
 }

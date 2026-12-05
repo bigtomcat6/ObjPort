@@ -33,6 +33,7 @@ impl ObjPortApp {
         let locale = self.locale;
         let live = self.live_transfer_count();
         let bucket = self.active_bucket().cloned();
+        let status = self.header_connection_status();
         let _has_workspace = self
             .browser
             .tree_rows()
@@ -220,16 +221,13 @@ impl ObjPortApp {
                             .child(
                                 h_flex()
                                     .gap(px(5.0))
-                                    .child(div().size(px(7.0)).rounded_full().bg(
-                                        if self.model.batch.connection
-                                            == crate::bridge::ConnectionMode::Connected
-                                        {
-                                            colors.ok
-                                        } else {
-                                            colors.muted
-                                        },
-                                    ))
-                                    .child(self.connection_status_label()),
+                                    .child(div().size(px(7.0)).rounded_full().bg(match status.1 {
+                                        StatusTone::Ok => colors.ok,
+                                        StatusTone::Warn => colors.warn,
+                                        StatusTone::Error => colors.error,
+                                        StatusTone::Muted => colors.muted,
+                                    }))
+                                    .child(tr(locale, status.0)),
                             )
                             .child(div().child(bucket.map_or_else(
                                 || tr(locale, "status.noBucket").to_owned(),
@@ -302,16 +300,27 @@ impl ObjPortApp {
             )
     }
 
-    fn connection_status_label(&self) -> String {
-        match self.model.batch.connection {
-            crate::bridge::ConnectionMode::Connected => {
-                tr(self.locale, "status.connected").to_owned()
-            }
-            crate::bridge::ConnectionMode::Paused => tr(self.locale, "status.paused").to_owned(),
-            crate::bridge::ConnectionMode::NotConnected => {
-                tr(self.locale, "status.notConnected").to_owned()
-            }
-        }
+    /// Status of the connection that owns the active tab, or of the first
+    /// connection when no tab is open. It follows that connection's bucket
+    /// discovery, which is the request that proves its credentials work.
+    fn header_connection_status(&self) -> (&'static str, StatusTone) {
+        let connection = self
+            .active_bucket()
+            .map(|bucket| bucket.connection().clone())
+            .or_else(|| {
+                self.browser
+                    .tree_rows()
+                    .into_iter()
+                    .find_map(|row| match row.id {
+                        crate::browser_state::TreeNodeId::Connection(id) => Some(id),
+                        _ => None,
+                    })
+            });
+        connection_status(
+            connection
+                .as_ref()
+                .and_then(|connection| self.browser.discovery_status(connection)),
+        )
     }
 
     pub(crate) fn toolbar_reason(&self, cx: &mut gpui::Context<Self>) -> Option<String> {
@@ -1559,5 +1568,75 @@ mod tests {
         let tooltip = tree_row_tooltip_text("photo-archive", Some(region), None);
         assert!(tooltip.contains(region), "{tooltip}");
         assert!(!tooltip.contains('\u{2026}'), "{tooltip}");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusTone {
+    Ok,
+    Warn,
+    Error,
+    Muted,
+}
+
+/// Header label key and dot tone for one connection's discovery state.
+fn connection_status(
+    status: Option<&crate::browser_state::DiscoveryStatus>,
+) -> (&'static str, StatusTone) {
+    use crate::browser_state::DiscoveryStatus;
+    match status {
+        Some(DiscoveryStatus::Loaded) => ("status.connected", StatusTone::Ok),
+        Some(DiscoveryStatus::Loading) => ("status.connecting", StatusTone::Muted),
+        // ListBuckets was refused, but saved or manual buckets can still work.
+        Some(DiscoveryStatus::Denied(_)) => ("status.restricted", StatusTone::Warn),
+        Some(DiscoveryStatus::Failed(_)) => ("status.connectionFailed", StatusTone::Error),
+        Some(DiscoveryStatus::NotStarted) | None => ("status.notConnected", StatusTone::Muted),
+    }
+}
+
+#[cfg(test)]
+mod connection_status_tests {
+    use super::{connection_status, StatusTone};
+    use crate::browser_state::{BrowserState, ConnectionId};
+    use objport_core::browser::{BrowseError, Bucket, BucketPage};
+
+    fn discovered(result: Result<BucketPage, BrowseError>) -> (&'static str, StatusTone) {
+        let connection = ConnectionId::new("acct");
+        let mut state = BrowserState::new();
+        state.add_connection(connection.clone(), "Account");
+        assert_eq!(
+            connection_status(state.discovery_status(&connection)),
+            ("status.notConnected", StatusTone::Muted)
+        );
+        let job = state.request_discovery(&connection).expect("discovery");
+        assert_eq!(
+            connection_status(state.discovery_status(&connection)),
+            ("status.connecting", StatusTone::Muted)
+        );
+        assert!(state.apply_bucket_page(&job, result));
+        connection_status(state.discovery_status(&connection))
+    }
+
+    /// The header used to show the legacy transfer bridge, which is never
+    /// connected in production, so it always read "Not connected".
+    #[test]
+    fn header_status_follows_bucket_discovery() {
+        let page = BucketPage {
+            buckets: vec![Bucket::new("photos", "cn-shanghai").unwrap()],
+            next: None,
+        };
+        assert_eq!(discovered(Ok(page)), ("status.connected", StatusTone::Ok));
+        assert_eq!(
+            discovered(Err(BrowseError::permission_denied())),
+            ("status.restricted", StatusTone::Warn)
+        );
+        assert_eq!(
+            discovered(Err(BrowseError::timeout())),
+            ("status.connectionFailed", StatusTone::Error)
+        );
+        assert_eq!(
+            connection_status(None),
+            ("status.notConnected", StatusTone::Muted)
+        );
     }
 }
