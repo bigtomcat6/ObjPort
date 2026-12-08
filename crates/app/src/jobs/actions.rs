@@ -634,6 +634,6 @@ fn remote_failure(message: String, error: &BrowseError) -> JobFailure {
         ErrorClass::Integrity => JobFailure::failed(message),
         ErrorClass::NotRestored => JobFailure::failed(message),
     };
-    failure.diagnostics = Some(Diagnostics::from_browse_error(error));
+    failure.diagnostics = Some(Box::new(Diagnostics::from_browse_error(error)));
     failure
 }

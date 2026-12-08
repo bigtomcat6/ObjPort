@@ -413,8 +413,14 @@ impl ObjPortApp {
                 } else {
                     row.done_bytes as f32 / row.size_bytes as f32
                 };
-                let (label, color) =
-                    job_phase_display(row.phase, &row.message, &row.kind, locale, colors);
+                let (label, color) = job_phase_display(
+                    row.phase,
+                    &row.message,
+                    row.failure_reason,
+                    &row.kind,
+                    locale,
+                    colors,
+                );
                 let bar_color = if matches!(
                     row.phase,
                     crate::ui::shell::JobRowPhase::Failed
@@ -498,14 +504,22 @@ fn render_log_view(
                 ToastLevel::Info => colors.text,
             };
             div()
-                .whitespace_nowrap()
-                .truncate()
+                .w_full()
+                .min_w_0()
+                // Wrap instead of truncating: a long key and its safe
+                // diagnostic must remain readable inside the scroll pane.
+                // GPUI breaks an unseparated token when it exceeds the line.
+                .whitespace_normal()
                 .text_color(color)
-                .child(match line.time {
-                    Some(time) => format!("{time}  {}", line.text),
-                    None => line.text,
-                })
+                .child(log_line_display(&line))
         }))
+}
+
+fn log_line_display(line: &crate::ui::shell::LogLine) -> String {
+    match &line.time {
+        Some(time) => format!("{time}  {}", line.text),
+        None => line.text.clone(),
+    }
 }
 
 fn unknown(locale: Locale) -> &'static str {
@@ -515,6 +529,7 @@ fn unknown(locale: Locale) -> &'static str {
 fn job_phase_display(
     phase: crate::ui::shell::JobRowPhase,
     message: &str,
+    failure_reason: Option<crate::jobs::UploadFailureReason>,
     kind: &crate::jobs::JobKind,
     locale: Locale,
     colors: ShellColors,
@@ -543,9 +558,131 @@ fn job_phase_display(
         _ => colors.text,
     };
     let _ = kind;
+    if let (Phase::Failed, Some(reason)) = (phase, failure_reason) {
+        // The spec puts the short reason first on a failed upload row. The
+        // full key and provider diagnostic are in the Logs tab, not here.
+        return (
+            format!("{} · {label}", failure_reason_label(locale, reason)),
+            color,
+        );
+    }
     if message.is_empty() {
         (label.to_owned(), color)
     } else {
         (format!("{label} · {message}"), color)
+    }
+}
+
+/// Short localized reason for a failed upload row. The full key and safe
+/// provider diagnostic live in the Logs tab; the status cell never repeats the
+/// key that the name column already shows.
+fn failure_reason_label(locale: Locale, reason: crate::jobs::UploadFailureReason) -> &'static str {
+    use crate::jobs::UploadFailureReason as Reason;
+    match reason {
+        Reason::Timeout => tr(locale, "panel.uploadFailureTimeout"),
+        Reason::TimeoutUncertain => tr(locale, "panel.uploadFailureTimeoutUncertain"),
+        Reason::Network => tr(locale, "panel.uploadFailureNetwork"),
+        Reason::Permission => tr(locale, "panel.uploadFailurePermission"),
+        Reason::Other => tr(locale, "panel.uploadFailureOther"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::{JobKind, UploadFailureReason};
+    use crate::ui::shell::JobRowPhase;
+
+    fn status(reason: UploadFailureReason, locale: Locale) -> String {
+        job_phase_display(
+            JobRowPhase::Failed,
+            "photos/2024/scan-0001.raw failed somewhere",
+            Some(reason),
+            &JobKind::Upload,
+            locale,
+            ShellColors::light(),
+        )
+        .0
+    }
+
+    #[test]
+    fn failed_upload_status_starts_with_short_localized_reason_and_omits_key() {
+        for (reason, english, chinese) in [
+            (UploadFailureReason::Timeout, "Upload timed out", "上传超时"),
+            (
+                UploadFailureReason::TimeoutUncertain,
+                "Upload timed out; result unconfirmed",
+                "上传超时，结果未确认",
+            ),
+            (
+                UploadFailureReason::Network,
+                "Network or service error",
+                "网络或服务错误",
+            ),
+            (
+                UploadFailureReason::Permission,
+                "Permission denied",
+                "权限不足",
+            ),
+            (
+                UploadFailureReason::Other,
+                "Upload failed; see log",
+                "上传失败，请查看日志",
+            ),
+        ] {
+            let english_status = status(reason, Locale::En);
+            assert!(
+                english_status.starts_with(english),
+                "English status must start with the reason: {english_status}"
+            );
+            assert!(english_status.ends_with("Failed"), "{english_status}");
+            assert!(
+                !english_status.contains("photos/2024/scan-0001.raw"),
+                "the row name already shows the key: {english_status}"
+            );
+
+            let chinese_status = status(reason, Locale::Zh);
+            assert!(
+                chinese_status.starts_with(chinese),
+                "Chinese status must start with the reason: {chinese_status}"
+            );
+            assert!(chinese_status.ends_with("失败"), "{chinese_status}");
+            assert!(
+                !chinese_status.contains("photos/2024/scan-0001.raw"),
+                "the row name already shows the key: {chinese_status}"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_row_without_a_typed_reason_keeps_the_existing_phase_wording() {
+        let (status, _) = job_phase_display(
+            JobRowPhase::Failed,
+            "The durable manifest could not be read",
+            None,
+            &JobKind::Upload,
+            Locale::En,
+            ShellColors::light(),
+        );
+        assert_eq!(status, "Failed · The durable manifest could not be read");
+    }
+
+    #[test]
+    fn log_entry_display_keeps_a_long_unbroken_key_and_safe_diagnostic() {
+        let key = format!(
+            "photos/2024/{}raw",
+            "very-long-unbroken-segment-".repeat(18)
+        );
+        let text = format!("Upload failed for {key}: storage error: HTTP 403, code=AccessDenied");
+        let line = crate::ui::shell::LogLine {
+            time: Some("12:34:56".into()),
+            level: ToastLevel::Error,
+            text,
+        };
+        let shown = log_line_display(&line);
+        assert!(shown.contains(&key), "{shown}");
+        assert!(shown.contains("HTTP 403"), "{shown}");
+        assert!(shown.contains("code=AccessDenied"), "{shown}");
+        assert!(shown.len() > 500, "{shown}");
     }
 }

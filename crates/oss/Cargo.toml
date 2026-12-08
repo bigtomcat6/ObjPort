@@ -23,6 +23,8 @@ objport-core = { path = "../core" }
 # metadata options (`HeadObject::send_with_copy_metadata`, CopyObject
 # REPLACE/ACL builder options).
 oss-native-sdk = { git = "https://github.com/bigtomcat6/alibabacloud-oss.git", rev = "2be39c38d783932fc098c5d57ea85f5984c5c3c3", version = "=0.1.0" }
+# Exact per-part elapsed deadlines around the SDK UploadPart call.
+tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -171,6 +171,7 @@ impl ObjPortApp {
             done_bytes: snapshot.bytes_done,
             phase: job_phase(snapshot.phase),
             message: snapshot.message.clone(),
+            failure_reason: snapshot.failure_reason,
             speed_bps: Some(snapshot.speed_bps),
             kind: snapshot.kind,
         };
@@ -190,11 +191,7 @@ impl ObjPortApp {
             LogLevel::Error => ToastLevel::Error,
         };
         let timestamp = time_from_millis(log.at_unix_millis);
-        let text = if let Some(request_id) = log.request_id {
-            format!("{} (RequestId {request_id})", log.message)
-        } else {
-            log.message
-        };
+        let text = job_log_text(&log);
         self.push_log(Some(timestamp), level, text);
     }
 
@@ -685,6 +682,16 @@ fn job_phase(phase: JobPhase) -> JobRowPhase {
     }
 }
 
+/// Preserve the complete job-log text in the in-memory Logs model. The panel
+/// wraps it; nothing here shortens the key or its safe diagnostic.
+fn job_log_text(log: &JobLog) -> String {
+    if let Some(request_id) = &log.request_id {
+        format!("{} (RequestId {request_id})", log.message)
+    } else {
+        log.message.clone()
+    }
+}
+
 fn time_from_millis(millis: u128) -> String {
     let total_seconds = (millis / 1000) as u64;
     let seconds = total_seconds % 60;
@@ -712,4 +719,28 @@ fn row_is_restoring(row: &crate::browser_state::ObjectRow) -> bool {
         row.restore,
         Some(objport_core::browser::RestoreState::Pending)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_log_text_keeps_a_long_unbroken_key_and_safe_diagnostic() {
+        let key = format!(
+            "photos/2024/{}raw",
+            "very-long-unbroken-segment-".repeat(18)
+        );
+        let diagnostic =
+            format!("Upload failed for {key}: storage error: HTTP 403, code=AccessDenied");
+        let log = JobLog::new(LogLevel::Error, None, diagnostic);
+        let text = job_log_text(&log);
+        assert!(
+            text.contains(&key),
+            "the full key must reach the Logs model"
+        );
+        assert!(text.contains("HTTP 403"), "{text}");
+        assert!(text.contains("code=AccessDenied"), "{text}");
+        assert!(text.len() > 500, "the diagnostic must not be shortened");
+    }
 }

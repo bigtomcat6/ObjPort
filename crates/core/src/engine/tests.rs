@@ -1,4 +1,5 @@
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use rusqlite::Connection;
 
@@ -6,7 +7,7 @@ use super::{
     AttemptStatus, Engine, Error, ManualTransitionConfirmation, ObjectStatus,
     TransitionAclKnowledge, TransitionMetadataKnowledge, UploadMode, UploadOptions,
 };
-use crate::storage::StorageClass;
+use crate::storage::{StorageClass, StorageError};
 use crate::test_support::{FakeStorage, Harness};
 
 fn pause_on_complete_write_contention(
@@ -404,4 +405,315 @@ async fn manual_transition_accepts_an_app_owned_key_outside_the_legacy_prefix() 
         .unwrap();
     assert_eq!(report.outcome, super::TransitionOutcome::Archived);
     assert_eq!(harness.fake.counts().copy, 1);
+}
+
+#[tokio::test]
+async fn shared_part_admission_halves_across_files_and_recovers_to_ceiling() {
+    let one = crate::test_support::pattern(128 * 1024);
+    let four = crate::test_support::pattern(4 * 128 * 1024);
+    let harness = Harness::with(
+        &[("a.NEF", &one), ("b.NEF", &four), ("c.NEF", &four)],
+        |config, fake| {
+            config.part_size = 128 * 1024;
+            config.max_concurrent_parts = 4;
+            config.max_concurrent_uploads = 1;
+            config.max_buffer_bytes = 4 * 1024 * 1024;
+            config.max_retries = 2;
+            config.retry_base_delay = Duration::from_millis(1);
+            config.retry_max_delay = Duration::from_millis(2);
+            fake.timeout_part.insert(1, 1);
+            fake.part_lane_barrier_timeout = Duration::from_millis(100);
+        },
+    );
+    assert_eq!(harness.engine.part_admission.ceiling, 4);
+    let keys = harness.scan(&["nef"], "library/raw");
+
+    // A's first part times out in the initial generation: the shared cap is
+    // halved (4 -> 2) while that send drains, and the retry is admitted under
+    // the lower cap.
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.engine.part_admission.cap(), 2);
+    harness.fake.reset_part_pressure();
+
+    // B is a different file, but the halved engine-wide cap still applies: its
+    // four-part chunk runs at most two sends at once. The two-active barrier
+    // makes the overlap observable without racing a wall-clock sleep.
+    harness.fake.configure(|fake| fake.part_lane_barrier = 2);
+    let report = harness.engine.upload_key(&keys[1]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(
+        harness.fake.max_active_parts(),
+        2,
+        "a timeout in one file must reduce admission for later files"
+    );
+    // Four clean sends raise the cap by one (2 -> 3).
+    assert_eq!(harness.engine.part_admission.cap(), 3);
+    harness.fake.reset_part_pressure();
+
+    // C now runs under the recovered cap of three; three overlapping sends are
+    // observable, and four more clean sends reach the configured ceiling.
+    harness.fake.configure(|fake| fake.part_lane_barrier = 3);
+    let report = harness.engine.upload_key(&keys[2]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.max_active_parts(), 3);
+    assert_eq!(harness.engine.part_admission.cap(), 4);
+}
+
+#[tokio::test]
+async fn final_timeout_retry_runs_alone_and_succeeds_with_low_retry_budget() {
+    let bytes = crate::test_support::pattern(4 * 128 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 4;
+        config.max_concurrent_uploads = 1;
+        config.max_buffer_bytes = 4 * 1024 * 1024;
+        config.max_retries = 1;
+        config.retry_base_delay = Duration::from_millis(1);
+        config.retry_max_delay = Duration::from_millis(2);
+        fake.part_delay = Duration::from_millis(2);
+        fake.part_deadline = Some(Duration::from_millis(3));
+        fake.part_lane_barrier = 4;
+        fake.part_lane_barrier_timeout = Duration::from_millis(100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().initiate, 1);
+    assert_eq!(harness.fake.counts().complete, 1);
+
+    let activity = harness.fake.part_activity();
+    assert!(
+        activity.iter().any(|(_, active)| *active > 1),
+        "the initial sends must share the simulated one-lane congestion: {activity:?}"
+    );
+    let mut attempts = std::collections::HashMap::new();
+    for (number, active) in &activity {
+        let attempt = attempts.entry(*number).or_insert(0_u32);
+        *attempt += 1;
+        if *attempt == 2 {
+            assert_eq!(
+                *active, 1,
+                "the final timeout retry of part {number} must run with exclusive admission: {activity:?}"
+            );
+        }
+    }
+    for number in 1..=4 {
+        assert_eq!(harness.fake.part_upload_count(number), 2, "part {number}");
+    }
+    assert_eq!(harness.fake.part_timeout_count(), 4);
+}
+
+#[tokio::test]
+async fn any_timeout_reserves_the_last_retry_exclusive_after_later_transients() {
+    use crate::test_support::FakePartFault;
+    use std::collections::VecDeque;
+
+    let bytes = crate::test_support::pattern(2 * 128 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 2;
+        config.max_concurrent_uploads = 2;
+        config.max_buffer_bytes = 2 * 1024 * 1024;
+        config.max_retries = 3;
+        config.retry_base_delay = Duration::from_millis(1);
+        config.retry_max_delay = Duration::from_millis(2);
+        // Part 1 stays active long enough to overlap part 2's retry sequence.
+        fake.part_delay = Duration::from_millis(200);
+        fake.part_lane_barrier = 2;
+        fake.part_lane_barrier_timeout = Duration::from_millis(50);
+        fake.part_faults.insert(
+            2,
+            VecDeque::from([
+                FakePartFault::Timeout,
+                FakePartFault::Transient,
+                FakePartFault::Transient,
+            ]),
+        );
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().complete, 1);
+
+    let activity = harness.fake.part_activity();
+    let part_two: Vec<_> = activity
+        .iter()
+        .filter(|(number, _)| *number == 2)
+        .copied()
+        .collect();
+    assert_eq!(part_two.len(), 4, "{activity:?}");
+    assert_eq!(
+        part_two[3].1, 1,
+        "the last send must be exclusive because this part timed out earlier, even though the two failures immediately before it were transient: {activity:?}"
+    );
+    assert_eq!(harness.fake.part_upload_count(1), 1);
+    assert_eq!(harness.fake.part_upload_count(2), 4);
+    assert_eq!(harness.fake.part_timeout_count(), 1);
+}
+
+#[tokio::test]
+async fn exhausted_timeout_retries_stay_resumable_and_keep_valid_receipts_only() {
+    let bytes = crate::test_support::pattern(2 * 128 * 1024);
+    let harness = Harness::with(&[("a.NEF", &bytes)], |config, fake| {
+        config.part_size = 128 * 1024;
+        config.max_concurrent_parts = 2;
+        config.max_concurrent_uploads = 1;
+        config.max_buffer_bytes = 2 * 1024 * 1024;
+        config.max_retries = 1;
+        config.retry_base_delay = Duration::from_millis(1);
+        config.retry_max_delay = Duration::from_millis(2);
+        fake.timeout_part.insert(2, 100);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let error = harness.engine.upload_key(&keys[0]).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            Error::Storage(StorageError::UploadPartTimeout {
+                number: 2,
+                may_have_applied: true,
+                ..
+            })
+        ),
+        "{error:?}"
+    );
+    assert!(error.is_transient());
+    let snapshot = harness.engine.snapshot_key(&keys[0]).unwrap().unwrap();
+    assert_eq!(
+        snapshot.status,
+        ObjectStatus::Uploading,
+        "an exhausted timeout budget is resumable, not a terminal Failed row"
+    );
+    assert_eq!(snapshot.parts_uploaded, 1);
+    assert!(snapshot.last_error.is_none());
+    assert!(!harness.fake.object_exists(keys[0].as_str()));
+    assert!(snapshot.upload_id.is_some());
+    assert_eq!(
+        harness.fake.part_upload_count(2),
+        2,
+        "one attempt plus one retry; no invalid receipt was recorded"
+    );
+
+    // Clearing the timeout resumes the same attempt and upload id. The part
+    // with a valid durable receipt is not sent again.
+    harness.fake.configure(|fake| fake.timeout_part.clear());
+    let report = harness.engine.upload_key(&keys[0]).await.unwrap();
+    assert_eq!(report.status, ObjectStatus::Verified);
+    assert_eq!(harness.fake.counts().initiate, 1);
+    assert_eq!(harness.fake.counts().complete, 1);
+    assert_eq!(harness.fake.part_upload_count(1), 1);
+    assert_eq!(harness.fake.part_upload_count(2), 3);
+}
+
+#[tokio::test]
+async fn stale_admission_outcomes_do_not_halve_or_count_as_recovery() {
+    let admission = Arc::new(super::PartAdmission::new(4));
+    let old = admission.acquire().await;
+    admission.record_failure(old.timeout_epoch(), old.success_generation(), true);
+    assert_eq!(admission.cap(), 2);
+    for _ in 0..8 {
+        admission.record_failure(old.timeout_epoch(), old.success_generation(), true);
+        admission.record_success(old.success_generation());
+    }
+    assert_eq!(
+        admission.cap(),
+        2,
+        "stale outcomes must neither halve again nor count as recovery"
+    );
+
+    let current = admission.acquire().await;
+    assert!(current.timeout_epoch() > old.timeout_epoch());
+    assert!(current.success_generation() > old.success_generation());
+    for _ in 0..4 {
+        admission.record_success(current.success_generation());
+    }
+    assert_eq!(
+        admission.cap(),
+        3,
+        "four consecutive current-generation successes recover one slot"
+    );
+
+    let floor = Arc::new(super::PartAdmission::new(1));
+    let permit = floor.acquire().await;
+    floor.record_failure(permit.timeout_epoch(), permit.success_generation(), true);
+    assert_eq!(floor.cap(), 1, "the cap never falls below one");
+}
+
+#[tokio::test]
+async fn recovery_does_not_mask_an_in_flight_timeout_or_over_recover() {
+    let admission = Arc::new(super::PartAdmission::new(8));
+    let before_timeout = admission.acquire().await;
+    admission.record_failure(
+        before_timeout.timeout_epoch(),
+        before_timeout.success_generation(),
+        true,
+    );
+    assert_eq!(admission.cap(), 4);
+
+    // Admitted under the post-timeout epoch, before the recovery window moves.
+    let long_send = admission.acquire().await;
+    let short_send = admission.acquire().await;
+    for _ in 0..4 {
+        admission.record_success(short_send.success_generation());
+    }
+    assert_eq!(admission.cap(), 5, "four clean sends recover one slot");
+
+    // A success from before that cap increase belongs to the old recovery
+    // window and must not count toward another increase.
+    admission.record_success(long_send.success_generation());
+    assert_eq!(admission.cap(), 5);
+
+    // The long send was admitted before the increase but its timeout epoch is
+    // still current: it must not lose its congestion signal.
+    admission.record_failure(
+        long_send.timeout_epoch(),
+        long_send.success_generation(),
+        true,
+    );
+    assert_eq!(
+        admission.cap(),
+        2,
+        "an in-flight timeout after recovery still halves the cap"
+    );
+
+    // That was the first timeout of the epoch; a second old-epoch report is
+    // stale and must not halve again.
+    admission.record_failure(
+        long_send.timeout_epoch(),
+        long_send.success_generation(),
+        true,
+    );
+    assert_eq!(admission.cap(), 2);
+}
+
+#[tokio::test]
+async fn cancelled_exclusive_waiter_releases_the_drain_barrier() {
+    let admission = Arc::new(super::PartAdmission::new(2));
+    let held = admission.acquire().await;
+    let waiter = {
+        let admission = Arc::clone(&admission);
+        tokio::spawn(async move {
+            let _permit = admission.acquire_exclusive().await;
+        })
+    };
+    for _ in 0..100 {
+        if admission.state.lock().unwrap().exclusive_waiters == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(admission.state.lock().unwrap().exclusive_waiters, 1);
+    waiter.abort();
+    let _ = waiter.await;
+    assert_eq!(
+        admission.state.lock().unwrap().exclusive_waiters,
+        0,
+        "dropping a final retry future must release its exclusive wait"
+    );
+    drop(held);
+    let permit = tokio::time::timeout(Duration::from_millis(200), admission.acquire())
+        .await
+        .expect("a cancelled exclusive waiter must not keep ordinary admissions blocked");
+    drop(permit);
 }

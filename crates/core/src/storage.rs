@@ -452,7 +452,7 @@ pub struct ManualCopyResult {
 pub enum StorageError {
     #[error("object missing: {key}")]
     MissingObject { key: String },
-    #[error("upload missing: {upload_id}")]
+    #[error("upload missing")]
     MissingUpload { upload_id: String },
     #[error("object already exists: {key}")]
     AlreadyExists { key: String },
@@ -460,6 +460,22 @@ pub enum StorageError {
     Conflict { message: String },
     #[error("transient storage failure: {message}")]
     Transient { message: String },
+    /// An `UploadPart` send did not finish within its deadline.
+    ///
+    /// This is transient: the same planned part (number, content and upload id)
+    /// may be retried. `may_have_applied` preserves whether the provider could
+    /// have accepted the bytes before the timeout, so a timed-out send is never
+    /// treated as a clean no-op.
+    #[error(
+        "upload part {number} (size {size}) timed out after {deadline:?} (http status {http_status:?}, may have applied: {may_have_applied})"
+    )]
+    UploadPartTimeout {
+        number: u32,
+        size: u64,
+        deadline: std::time::Duration,
+        http_status: Option<u16>,
+        may_have_applied: bool,
+    },
     #[error("checksum mismatch: expected {expected}, got {actual}")]
     ChecksumMismatch { expected: String, actual: String },
     #[error("storage operation unsupported: {message}")]
@@ -472,7 +488,10 @@ pub enum StorageError {
 
 impl StorageError {
     pub fn is_transient(&self) -> bool {
-        matches!(self, Self::Transient { .. })
+        matches!(
+            self,
+            Self::Transient { .. } | Self::UploadPartTimeout { .. }
+        )
     }
 
     pub fn is_missing_object(&self) -> bool {
