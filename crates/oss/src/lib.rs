@@ -42,7 +42,9 @@ mod storage;
 
 pub use browser::{OssBrowseCapabilities, OssBrowseStorage, OssDiscovery, OSS_BROWSE_CAPABILITIES};
 pub use config::{
-    OssConfig, OssConfigError, ACCELERATED_ENDPOINT, COPY_TRANSITION_MAX_BYTES, PROVIDER,
+    OssConfig, OssConfigError, UploadPartTimeoutPolicy, ACCELERATED_ENDPOINT,
+    COPY_TRANSITION_MAX_BYTES, PROVIDER, UPLOAD_PART_TIMEOUT_BASE,
+    UPLOAD_PART_TIMEOUT_BYTES_PER_SECOND,
 };
 pub use oss_native_sdk::Credentials;
 pub use storage::OssStorage;

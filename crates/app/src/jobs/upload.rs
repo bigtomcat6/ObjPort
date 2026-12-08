@@ -24,12 +24,13 @@ use std::sync::Arc;
 use objport_core::engine::{is_legacy_collision_failure, UploadMode, UploadOptions};
 use objport_core::{
     AmbiguousStage, Error as CoreError, ErrorKind, Event as CoreEvent, ObjectKey, ObjectStatus,
-    SelectedFile, TransitionOutcome, UploadReport,
+    SelectedFile, StorageError, TransitionOutcome, UploadReport,
 };
 
+use crate::jobs::log::sanitize_log_text;
 use crate::jobs::queue::{
     update_bytes, JobEvent, JobFailure, JobId, JobPhase, RemoteExistingReview, SharedState,
-    UploadLifecycle, UploadSpec,
+    UploadFailureReason, UploadLifecycle, UploadSpec,
 };
 
 pub(crate) async fn run_upload(
@@ -462,11 +463,12 @@ fn start_event_listener(
                     state.update(id, |job| {
                         job.phase = JobPhase::NeedsAttention;
                         job.message = format!(
-                            "{} outcome ambiguous: {message}",
+                            "{} outcome ambiguous: {}",
                             match stage {
                                 AmbiguousStage::Complete => "Complete",
                                 AmbiguousStage::Transition => "Transition",
-                            }
+                            },
+                            sanitize_log_text(&message)
                         );
                     });
                 }
@@ -475,7 +477,8 @@ fn start_event_listener(
                     message,
                 } if event_key == key => {
                     state.update(id, |job| {
-                        job.message = format!("Engine reported failure: {message}");
+                        job.message =
+                            format!("Engine reported failure: {}", sanitize_log_text(&message));
                     });
                 }
                 CoreEvent::TransitionFailed {
@@ -484,7 +487,8 @@ fn start_event_listener(
                 } if event_key == key => {
                     state.update(id, |job| {
                         job.phase = JobPhase::NeedsAttention;
-                        job.message = format!("Class transition failed: {message}");
+                        job.message =
+                            format!("Class transition failed: {}", sanitize_log_text(&message));
                     });
                 }
                 _ => {}
@@ -619,23 +623,34 @@ fn map_engine_failure(
     error: CoreError,
 ) -> JobFailure {
     let kind = error.kind();
-    let message = format!("Upload failed for {key}: {error}");
     let snapshot = state
         .lock_jobs()
         .get(&id)
         .map(|job| job.message.clone())
         .unwrap_or_default();
     let phase = phase_for_engine_failure(kind, &snapshot);
+    // Only a plain Failed row needs a short localized reason. Conflict,
+    // attention and remote-existing rows keep their more specific wording.
+    let failure_reason = (phase == JobPhase::Failed).then(|| classify_upload_failure(&error));
+    let message = match failure_reason {
+        Some(reason) => upload_failure_summary(reason).to_owned(),
+        None => sanitize_log_text(&format!("Upload failed for {key}: {error}")),
+    };
+    let log_detail = failure_reason.map(|_reason| upload_failure_log_detail(key, &error));
     let mut failure = match phase {
         JobPhase::Conflict => JobFailure::conflict(message),
         JobPhase::NeedsAttention => JobFailure::attention(message),
         JobPhase::SkippedRemoteExisting => JobFailure {
             phase,
             message,
+            log_detail: None,
+            failure_reason: None,
             diagnostics: None,
         },
         _ => JobFailure::failed(message),
     };
+    failure.log_detail = log_detail;
+    failure.failure_reason = failure_reason;
     // A conflict is a terminal, non-retryable outcome. Keep the durable
     // manifest untouched and never re-dispatch Complete.
     if phase == JobPhase::Conflict {
@@ -645,6 +660,91 @@ fn map_engine_failure(
         );
     }
     failure
+}
+
+/// Short row wording for a terminal upload failure. The full key and the
+/// original safe diagnostic are emitted separately through the job log.
+fn upload_failure_summary(reason: UploadFailureReason) -> &'static str {
+    match reason {
+        UploadFailureReason::Timeout => "Upload timed out",
+        UploadFailureReason::TimeoutUncertain => "Upload timed out; result unconfirmed",
+        UploadFailureReason::Network => "Network or service error",
+        UploadFailureReason::Permission => "Permission denied",
+        UploadFailureReason::Other => "Upload failed; see log",
+    }
+}
+
+/// Classify only what the typed error can prove. A transient storage error is
+/// reported as a network/service problem; a 403/401 or an allowlisted auth
+/// code is a permission problem; everything else falls back to a generic
+/// failure rather than guessing.
+fn classify_upload_failure(error: &CoreError) -> UploadFailureReason {
+    match error {
+        CoreError::Storage(StorageError::UploadPartTimeout {
+            may_have_applied: true,
+            ..
+        }) => UploadFailureReason::TimeoutUncertain,
+        CoreError::Storage(StorageError::UploadPartTimeout { .. }) => UploadFailureReason::Timeout,
+        CoreError::Storage(StorageError::Transient { .. }) => UploadFailureReason::Network,
+        CoreError::Storage(
+            StorageError::Permanent { message } | StorageError::Unsupported { message },
+        ) if is_permission_diagnostic(message) => UploadFailureReason::Permission,
+        _ => UploadFailureReason::Other,
+    }
+}
+
+fn is_permission_diagnostic(message: &str) -> bool {
+    [
+        "HTTP 401",
+        "HTTP 403",
+        "AccessDenied",
+        "InvalidAccessKeyId",
+        "SignatureDoesNotMatch",
+        "SecurityTokenExpired",
+    ]
+    .into_iter()
+    .any(|marker| message.contains(marker))
+        || message.to_ascii_lowercase().contains("permission denied")
+}
+
+/// Build the only upload-failure text that may enter the job log. The typed
+/// timeout fields are rendered structurally; every other engine diagnostic is
+/// passed through the existing conservative credential redactor. The full key
+/// stays here so the narrow row can omit it.
+fn upload_failure_log_detail(key: &ObjectKey, error: &CoreError) -> String {
+    let detail = match error {
+        CoreError::Storage(StorageError::UploadPartTimeout {
+            number,
+            size,
+            deadline,
+            http_status,
+            may_have_applied,
+        }) => {
+            let mut detail = format!(
+                "operation=UploadPart part={number} size={size} deadline_ms={}",
+                deadline.as_millis()
+            );
+            if let Some(status) = http_status {
+                detail.push_str(&format!(" http={status}"));
+            }
+            detail.push_str(&format!(" may_have_applied={may_have_applied}"));
+            if *may_have_applied {
+                detail.push_str(
+                    "; the remote part may have been applied and the outcome is not confirmed",
+                );
+            }
+            detail
+        }
+        // The upload id is an opaque provider identifier. It is never a safe
+        // diagnostic, and a bare value would not match any credential marker,
+        // so it is omitted instead of being run through the redactor.
+        CoreError::Storage(StorageError::MissingUpload { .. }) => {
+            "storage error: the multipart upload is no longer known to the provider; the opaque upload id is omitted".to_owned()
+        }
+        CoreError::Storage(storage) => format!("storage error: {storage}"),
+        _ => format!("{error}"),
+    };
+    sanitize_log_text(&format!("Upload failed for {key}: {detail}"))
 }
 
 /// Map an engine error kind to a terminal queue phase. The manifest message is
@@ -672,8 +772,44 @@ fn phase_for_engine_failure(kind: ErrorKind, manifest_message: &str) -> JobPhase
 
 #[cfg(test)]
 mod tests {
-    use crate::jobs::queue::{JobPhase, UploadLifecycle};
-    use objport_core::{ErrorKind, StorageClass};
+    use std::time::Duration;
+
+    use crate::jobs::queue::{
+        JobFailure, JobPhase, JobSpec, SharedState, UploadFailureReason, UploadLifecycle,
+        UploadSpec,
+    };
+    use objport_core::{
+        Error as CoreError, ErrorKind, ObjectKey, StorageClass, StorageError, Target,
+    };
+
+    fn upload_key() -> ObjectKey {
+        ObjectKey::new("photos/2024/scan-0001.raw").expect("static test key is valid")
+    }
+
+    fn mapped_timeout_failure() -> (JobFailure, String) {
+        let key = upload_key();
+        let target = Target::new("fake-oss", "objport-test", "cn-hangzhou").unwrap();
+        let scope = crate::jobs::JobScope::new(target, "photos/2024").unwrap();
+        let (events, _receiver) = async_channel::unbounded();
+        let state = SharedState::new(scope, 8, None, events);
+        let spec = JobSpec::Upload(UploadSpec {
+            entry: crate::jobs::UploadEntry::new(key.clone(), 1024),
+            lifecycle: UploadLifecycle::Standard,
+            scope: state.stamp(),
+        });
+        let job = state.new_job(&spec);
+        let id = job.id;
+        state.add_job(job);
+        let error = CoreError::Storage(StorageError::UploadPartTimeout {
+            number: 2,
+            size: 128 * 1024,
+            deadline: Duration::from_secs(30),
+            http_status: Some(200),
+            may_have_applied: true,
+        });
+        let failure = super::map_engine_failure(&state, id, &key, error);
+        (failure, key.as_str().to_owned())
+    }
 
     #[test]
     fn transition_target_is_required_for_convert_lifecycle() {
@@ -700,5 +836,111 @@ mod tests {
             super::phase_for_engine_failure(ErrorKind::Manifest, "already exists and is not owned"),
             JobPhase::Conflict
         );
+    }
+
+    #[test]
+    fn upload_timeout_routes_short_row_reason_and_full_safe_log_detail() {
+        let (failure, key) = mapped_timeout_failure();
+        assert_eq!(failure.phase, JobPhase::Failed);
+        assert!(!failure.phase.is_success());
+        assert_eq!(
+            failure.failure_reason,
+            Some(UploadFailureReason::TimeoutUncertain)
+        );
+        assert_eq!(failure.message, "Upload timed out; result unconfirmed");
+        assert!(!failure.message.contains(&key));
+        let log = failure.log_message();
+        assert!(log.contains(&key), "log must keep the full key: {log}");
+        assert!(log.contains("operation=UploadPart"), "{log}");
+        assert!(log.contains("part=2"), "{log}");
+        assert!(log.contains("size=131072"), "{log}");
+        assert!(log.contains("deadline_ms=30000"), "{log}");
+        assert!(log.contains("http=200"), "{log}");
+        assert!(log.contains("may_have_applied=true"), "{log}");
+        assert!(log.contains("outcome is not confirmed"), "{log}");
+        assert!(!log.contains("definitely failed"), "{log}");
+    }
+
+    #[test]
+    fn upload_failure_categories_cover_network_permission_and_fallback() {
+        let definite_timeout = CoreError::Storage(StorageError::UploadPartTimeout {
+            number: 1,
+            size: 1,
+            deadline: Duration::from_secs(1),
+            http_status: Some(408),
+            may_have_applied: false,
+        });
+        assert_eq!(
+            super::classify_upload_failure(&definite_timeout),
+            UploadFailureReason::Timeout
+        );
+
+        let transient = CoreError::Storage(StorageError::Transient {
+            message: "HTTP 503".into(),
+        });
+        assert_eq!(
+            super::classify_upload_failure(&transient),
+            UploadFailureReason::Network
+        );
+        assert_eq!(
+            super::phase_for_engine_failure(transient.kind(), ""),
+            JobPhase::Failed
+        );
+
+        let denied = CoreError::Storage(StorageError::Permanent {
+            message: "HTTP 403, code=AccessDenied".into(),
+        });
+        assert_eq!(
+            super::classify_upload_failure(&denied),
+            UploadFailureReason::Permission
+        );
+        assert_eq!(
+            super::phase_for_engine_failure(denied.kind(), ""),
+            JobPhase::Failed
+        );
+
+        let fallback = CoreError::Storage(StorageError::Permanent {
+            message: "HTTP 404".into(),
+        });
+        assert_eq!(
+            super::classify_upload_failure(&fallback),
+            UploadFailureReason::Other
+        );
+    }
+
+    #[test]
+    fn missing_upload_detail_omits_a_bare_opaque_upload_id() {
+        // Deliberately has no recognized credential marker: marker-based
+        // redaction would leave this bare provider identifier untouched.
+        let canary = "FAKE-SIGNATURE-CANARY-9f8e7d6c5b4a3210";
+        let error = CoreError::Storage(StorageError::MissingUpload {
+            upload_id: canary.to_owned(),
+        });
+        let detail = super::upload_failure_log_detail(&upload_key(), &error);
+        assert!(detail.contains("upload id is omitted"), "{detail}");
+        assert!(!detail.contains(canary), "{detail}");
+    }
+
+    #[test]
+    fn upload_failure_log_redacts_credentials_and_signed_query() {
+        let error = CoreError::Storage(StorageError::Permanent {
+            message: concat!(
+                "HTTP 403, code=AccessDenied ",
+                "Authorization: Bearer secret-token ",
+                "OSSAccessKeyId=key-id-material Signature=sig-material ",
+                "https://bucket.example.com/a.bin?OSSAccessKeyId=query-key&Signature=query-signature"
+            )
+            .into(),
+        });
+        let detail = super::upload_failure_log_detail(&upload_key(), &error);
+        assert!(detail.contains("photos/2024/scan-0001.raw"), "{detail}");
+        assert!(detail.contains("HTTP 403"), "{detail}");
+        assert!(detail.contains("code=AccessDenied"), "{detail}");
+        assert!(!detail.contains("secret-token"), "{detail}");
+        assert!(!detail.contains("key-id-material"), "{detail}");
+        assert!(!detail.contains("sig-material"), "{detail}");
+        assert!(!detail.contains("query-key"), "{detail}");
+        assert!(!detail.contains("query-signature"), "{detail}");
+        assert!(detail.contains("[redacted]"), "{detail}");
     }
 }

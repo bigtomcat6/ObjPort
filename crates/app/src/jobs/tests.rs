@@ -1513,10 +1513,22 @@ fn upload_reopens_legacy_complete_collision_before_trying_abort() {
     storage.remove_object(key.as_str());
     let denied = submit();
     assert_eq!(denied.phase, JobPhase::Failed, "{}", denied.message);
+    // The row keeps only the short localized fallback reason and never repeats
+    // the key that the name column already shows.
+    assert_eq!(
+        denied.failure_reason,
+        Some(crate::jobs::UploadFailureReason::Other)
+    );
+    assert_eq!(denied.message, "Upload failed; see log");
+    assert!(!denied.message.contains(key.as_str()), "{}", denied.message);
+    // The original safe diagnostic still reaches the existing job-log path.
     assert!(
-        denied.message.contains("abort denied"),
-        "{}",
-        denied.message
+        queue.logs().iter().any(|log| {
+            log.job_id == Some(denied.id)
+                && log.message.contains("abort denied")
+                && log.message.contains(key.as_str())
+        }),
+        "the failed upload must keep its safe diagnostic in the job log"
     );
     assert_eq!(storage.abort_count(), 1);
     assert_eq!(storage.complete_count(), 1);

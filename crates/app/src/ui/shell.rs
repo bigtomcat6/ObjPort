@@ -253,6 +253,7 @@ pub(crate) struct JobRow {
     pub done_bytes: u64,
     pub phase: JobRowPhase,
     pub message: String,
+    pub failure_reason: Option<crate::jobs::UploadFailureReason>,
     pub speed_bps: Option<u64>,
     pub kind: crate::jobs::JobKind,
 }
@@ -524,6 +525,7 @@ impl ObjPortApp {
                     crate::ui::session::SeedPhase::Failed => JobRowPhase::Failed,
                 },
                 message: transfer.message.clone(),
+                failure_reason: None,
                 speed_bps: transfer.speed_bps,
                 kind: crate::jobs::JobKind::Upload,
             });

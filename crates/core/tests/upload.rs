@@ -89,7 +89,14 @@ async fn pause_during_parts_keeps_receipts_and_resumes() {
         async move { engine.upload_key(&key).await }
     };
     let pause = async {
-        tokio::time::sleep(Duration::from_millis(70)).await;
+        // Wait for an observable part receipt instead of racing a fixed sleep;
+        // the upload then pauses at the chunk boundary after the first part.
+        loop {
+            if harness.fake.part_upload_count(1) > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
         harness.engine.pause_uploads();
     };
     let (report, ()) = tokio::join!(worker, pause);
@@ -260,6 +267,62 @@ async fn interrupted_upload_resumes_same_attempt_and_reuses_parts() {
     assert_eq!(harness.fake.part_upload_count(1), 1);
     assert_eq!(harness.fake.counts().initiate, 1);
     assert_eq!(harness.fake.counts().complete, 1);
+}
+
+#[tokio::test]
+async fn missing_upload_on_list_parts_keeps_id_out_of_diagnostics() {
+    use objport_core::{AbortRequest, Event, Storage, StorageError};
+
+    let harness = Harness::with(&[("a.NEF", b"test data")], |config, fake| {
+        config.max_retries = 0;
+        fake.fail_part.insert(1, 1);
+    });
+    let keys = harness.scan(&["nef"], "library/raw");
+    let key = &keys[0];
+    assert!(harness
+        .engine
+        .upload_key(key)
+        .await
+        .unwrap_err()
+        .is_transient());
+    let upload_id = harness.fake.latest_upload_id().unwrap();
+    // Expire the provider-side upload without changing the local manifest.
+    harness
+        .fake
+        .abort_multipart(AbortRequest {
+            key,
+            upload_id: &upload_id,
+        })
+        .await
+        .unwrap();
+
+    let mut events = harness.engine.subscribe();
+    let error = harness.engine.upload_key(key).await.unwrap_err();
+    assert!(matches!(
+        error,
+        Error::Storage(StorageError::MissingUpload { upload_id: ref missing_id })
+            if missing_id == &upload_id
+    ));
+    let snapshot = harness.engine.snapshot_key(key).unwrap().unwrap();
+    assert_eq!(snapshot.status, ObjectStatus::Failed);
+    assert_eq!(snapshot.upload_id.as_deref(), Some(upload_id.as_str()));
+    assert!(
+        !snapshot.last_error.unwrap().contains(&upload_id),
+        "persisted diagnostic includes the upload ID"
+    );
+    let message = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::UploadFailed {
+                key: failed_key,
+                message,
+            } if &failed_key == key => Some(message),
+            _ => None,
+        })
+        .expect("missing UploadFailed event");
+    assert!(
+        !message.contains(&upload_id),
+        "emitted diagnostic includes the upload ID"
+    );
 }
 
 #[tokio::test]

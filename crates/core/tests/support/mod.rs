@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -81,8 +81,31 @@ pub struct FakeConfig {
     pub list_page_size: usize,
     pub list_delay_when_parts_present: Option<std::time::Duration>,
     pub part_delay: std::time::Duration,
+    /// Simulated per-request deadline. A send whose transfer time
+    /// (`part_delay * concurrent sends`) exceeds it times out instead of
+    /// completing, modelling several sends sharing one finite bandwidth lane.
+    pub part_deadline: Option<std::time::Duration>,
+    /// When non-zero, an upload part waits until this many sends are active
+    /// (or `part_lane_barrier_timeout` passes) before deciding whether the
+    /// simulated lane is congested. Gives concurrency tests a positive
+    /// synchronization point instead of racing a fixed sleep.
+    pub part_lane_barrier: usize,
+    pub part_lane_barrier_timeout: std::time::Duration,
+    /// Inject a fixed number of `UploadPartTimeout` responses per part number
+    /// before any bytes are stored.
+    pub timeout_part: HashMap<u32, usize>,
+    /// Ordered per-attempt faults for a part number, consumed before the
+    /// timeout/failure counters above. Lets a test cover mixed sequences such
+    /// as timeout then transient errors without wall-clock races.
+    pub part_faults: HashMap<u32, VecDeque<FakePartFault>>,
     pub initiate_permanent_failure: bool,
     pub permanent_part_failure: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FakePartFault {
+    Timeout,
+    Transient,
 }
 
 impl Default for FakeConfig {
@@ -126,6 +149,11 @@ impl Default for FakeConfig {
             list_page_size: 2,
             list_delay_when_parts_present: None,
             part_delay: std::time::Duration::ZERO,
+            part_deadline: None,
+            part_lane_barrier: 0,
+            part_lane_barrier_timeout: std::time::Duration::from_millis(50),
+            timeout_part: HashMap::new(),
+            part_faults: HashMap::new(),
             initiate_permanent_failure: false,
             permanent_part_failure: None,
         }
@@ -141,6 +169,8 @@ struct State {
     counts: Counts,
     active_parts: usize,
     max_active_parts: usize,
+    part_activity: Vec<(u32, usize)>,
+    part_timeouts: usize,
 }
 
 struct FakeUpload {
@@ -159,6 +189,7 @@ pub struct FakeStorage {
     target: Target,
     state: Mutex<State>,
     config: Mutex<FakeConfig>,
+    part_active_changed: tokio::sync::Notify,
     pub on_missing_head: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     pub stall_present_head: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
@@ -179,6 +210,7 @@ impl FakeStorage {
             target,
             state: Mutex::new(State::default()),
             config: Mutex::new(FakeConfig::default()),
+            part_active_changed: tokio::sync::Notify::new(),
             on_missing_head: Mutex::new(None),
             stall_present_head: Mutex::new(None),
         }
@@ -194,6 +226,23 @@ impl FakeStorage {
 
     pub fn max_active_parts(&self) -> usize {
         self.state.lock().unwrap().max_active_parts
+    }
+
+    pub fn part_activity(&self) -> Vec<(u32, usize)> {
+        self.state.lock().unwrap().part_activity.clone()
+    }
+
+    pub fn part_timeout_count(&self) -> usize {
+        self.state.lock().unwrap().part_timeouts
+    }
+
+    /// Clear only pressure instrumentation; real counters and stored parts are
+    /// untouched so a later upload in the same test measures its own peak.
+    pub fn reset_part_pressure(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.max_active_parts = 0;
+        state.part_activity.clear();
+        state.part_timeouts = 0;
     }
 
     pub fn part_upload_count(&self, number: u32) -> usize {
@@ -339,6 +388,26 @@ impl FakeStorage {
         part.opaque = format!("tampered-{number}");
     }
 
+    /// Wait until `target` part sends are active or `limit` passes. The
+    /// notification future is enabled before the state check, so a send that
+    /// starts concurrently cannot be missed.
+    async fn wait_for_part_lane(&self, target: usize, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let notified = self.part_active_changed.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            if self.state.lock().unwrap().active_parts >= target {
+                return;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return;
+            }
+            let _ = tokio::time::timeout(deadline - now, notified).await;
+        }
+    }
+
     fn capabilities(&self) -> StorageCapabilities {
         let config = self.config.lock().unwrap();
         StorageCapabilities {
@@ -441,37 +510,125 @@ impl Storage for FakeStorage {
         &self,
         request: UploadPartRequest<'_>,
     ) -> Result<UploadedPart, StorageError> {
+        let (
+            part_delay,
+            part_deadline,
+            lane_barrier,
+            lane_barrier_timeout,
+            injected_timeout,
+            permanent_failure,
+            injected_transient,
+            omit_checksum,
+        ) = {
+            let mut config = self.config.lock().unwrap();
+            let ordered_fault = config
+                .part_faults
+                .get_mut(&request.number)
+                .and_then(|faults| faults.pop_front());
+            let injected_timeout = match ordered_fault {
+                Some(FakePartFault::Timeout) => true,
+                Some(FakePartFault::Transient) => false,
+                None => match config.timeout_part.get_mut(&request.number) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            let injected_transient = match ordered_fault {
+                Some(FakePartFault::Transient) => true,
+                Some(FakePartFault::Timeout) => false,
+                None => match config.fail_part.get_mut(&request.number) {
+                    Some(remaining) if *remaining > 0 => {
+                        *remaining -= 1;
+                        true
+                    }
+                    _ => false,
+                },
+            };
+            (
+                config.part_delay,
+                config.part_deadline,
+                config.part_lane_barrier,
+                config.part_lane_barrier_timeout,
+                injected_timeout,
+                config.permanent_part_failure == Some(request.number),
+                injected_transient,
+                config.omit_part_checksum_for == Some(request.number),
+            )
+        };
         {
             let mut state = self.state.lock().unwrap();
             state.active_parts += 1;
             state.max_active_parts = state.max_active_parts.max(state.active_parts);
+            let active = state.active_parts;
+            state.part_activity.push((request.number, active));
         }
-        let delay = self.config.lock().unwrap().part_delay;
+        self.part_active_changed.notify_waiters();
+        if lane_barrier > 0 {
+            self.wait_for_part_lane(lane_barrier, lane_barrier_timeout)
+                .await;
+        }
+        // Injected outcomes are decided after the barrier so a test can make
+        // their concurrency deterministic, but they do not pay the simulated
+        // transfer delay.
+        if injected_timeout || injected_transient || permanent_failure {
+            let mut state = self.state.lock().unwrap();
+            state.active_parts -= 1;
+            *state.counts.part_uploads.entry(request.number).or_insert(0) += 1;
+            if injected_timeout {
+                state.part_timeouts += 1;
+            }
+            drop(state);
+            self.part_active_changed.notify_waiters();
+            if injected_timeout {
+                return Err(StorageError::UploadPartTimeout {
+                    number: request.number,
+                    size: request.data.len() as u64,
+                    deadline: part_deadline.unwrap_or_else(|| std::time::Duration::from_secs(30)),
+                    http_status: Some(504),
+                    may_have_applied: true,
+                });
+            }
+            if permanent_failure {
+                return Err(StorageError::Permanent {
+                    message: format!("injected permanent part {} failure", request.number),
+                });
+            }
+            return Err(StorageError::Transient {
+                message: format!("injected part {} failure", request.number),
+            });
+        }
+        let active_now = self.state.lock().unwrap().active_parts;
+        let lane_congested = matches!(
+            part_deadline,
+            Some(deadline) if part_delay.saturating_mul(active_now as u32) > deadline
+        );
+        let delay = if lane_congested {
+            part_deadline.unwrap_or_default()
+        } else {
+            part_delay
+        };
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         let mut state = self.state.lock().unwrap();
         state.active_parts -= 1;
         *state.counts.part_uploads.entry(request.number).or_insert(0) += 1;
-        if self.config.lock().unwrap().permanent_part_failure == Some(request.number) {
-            return Err(StorageError::Permanent {
-                message: format!("injected permanent part {} failure", request.number),
+        if lane_congested {
+            state.part_timeouts += 1;
+            drop(state);
+            self.part_active_changed.notify_waiters();
+            return Err(StorageError::UploadPartTimeout {
+                number: request.number,
+                size: request.data.len() as u64,
+                deadline: part_deadline.unwrap_or_else(|| std::time::Duration::from_secs(30)),
+                http_status: Some(504),
+                may_have_applied: true,
             });
         }
-        if let Some(remaining) = self
-            .config
-            .lock()
-            .unwrap()
-            .fail_part
-            .get_mut(&request.number)
-        {
-            if *remaining > 0 {
-                *remaining -= 1;
-                return Err(StorageError::Transient {
-                    message: format!("injected part {} failure", request.number),
-                });
-            }
-        }
+        self.part_active_changed.notify_waiters();
         let upload = state.uploads.get_mut(request.upload_id).ok_or_else(|| {
             StorageError::MissingUpload {
                 upload_id: request.upload_id.to_owned(),
@@ -482,11 +639,7 @@ impl Storage for FakeStorage {
                 message: "upload belongs to a different key".into(),
             });
         }
-        let checksum = {
-            let config = self.config.lock().unwrap();
-            (config.omit_part_checksum_for != Some(request.number))
-                .then(|| Checksum::crc64_xz(request.data))
-        };
+        let checksum = (!omit_checksum).then(|| Checksum::crc64_xz(request.data));
         let opaque = format!(
             "etag-{}-{}",
             request.number,

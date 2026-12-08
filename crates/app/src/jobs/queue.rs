@@ -253,6 +253,24 @@ pub struct RemoteExistingReview {
     pub remote: RemoteExistingDetails,
 }
 
+/// Short, stable category for a terminal upload failure.
+///
+/// The transfer row localizes this into one short reason; the full key and the
+/// original safe engine diagnostic are written through the job-failure log
+/// path. The row never repeats the key because the name column already shows
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UploadFailureReason {
+    Timeout,
+    /// The part deadline expired after a send may have reached the provider;
+    /// the row must not present the remote part as definitely failed,
+    /// rejected or absent.
+    TimeoutUncertain,
+    Network,
+    Permission,
+    Other,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobSnapshot {
     pub id: JobId,
@@ -269,6 +287,9 @@ pub struct JobSnapshot {
     pub finished_at_unix_millis: Option<u128>,
     pub attempts: u32,
     pub message: String,
+    /// Set only for a terminal upload failure; the UI localizes this instead
+    /// of presenting the full diagnostic in the narrow status column.
+    pub failure_reason: Option<UploadFailureReason>,
     pub request_id: Option<String>,
 }
 
@@ -508,6 +529,7 @@ impl SharedState {
             finished_at_unix_millis: None,
             attempts: 0,
             message: String::new(),
+            failure_reason: None,
             request_id: None,
         }
     }
@@ -551,10 +573,21 @@ impl SharedState {
     }
 
     pub(crate) fn finish(&self, id: JobId, phase: JobPhase, message: impl Into<String>) {
+        self.finish_with_reason(id, phase, message, None);
+    }
+
+    pub(crate) fn finish_with_reason(
+        &self,
+        id: JobId,
+        phase: JobPhase,
+        message: impl Into<String>,
+        failure_reason: Option<UploadFailureReason>,
+    ) {
         let now = unix_millis();
         let snapshot = self.update(id, |job| {
             job.phase = phase;
             job.message = message.into();
+            job.failure_reason = failure_reason;
             job.finished_at_unix_millis = Some(now);
             if job.bytes_done > job.bytes_total {
                 job.bytes_total = job.bytes_done;
@@ -1184,6 +1217,7 @@ pub(crate) async fn run_worker(
                         state.update(id, |job| {
                             job.phase = JobPhase::Queued;
                             job.message = "Queued for retry".to_owned();
+                            job.failure_reason = None;
                             job.speed_bps = 0;
                         });
                         specs.insert(id, spec);
@@ -1252,6 +1286,7 @@ async fn run_one(
         job.started_at_unix_millis = Some(unix_millis());
         job.attempts += 1;
         job.message = "Preparing".to_owned();
+        job.failure_reason = None;
     });
     let result = match spec {
         JobSpec::Upload(spec) => {
@@ -1284,13 +1319,13 @@ async fn run_one(
             let mut log = JobLog::new(
                 crate::jobs::log::LogLevel::Error,
                 Some(id),
-                failure.message.clone(),
+                failure.log_message().to_owned(),
             );
             if let Some(diagnostics) = &failure.diagnostics {
                 log = log.with_diagnostics(diagnostics);
             }
             state.log(log);
-            state.finish(id, phase, failure.message);
+            state.finish_with_reason(id, phase, failure.message, failure.failure_reason);
             (retry_spec, false)
         }
     }
@@ -1298,8 +1333,16 @@ async fn run_one(
 
 pub(crate) struct JobFailure {
     pub(crate) phase: JobPhase,
+    /// Short text shown in the row. For an upload failure this is only the
+    /// stable reason; the key and provider diagnostic stay in `log_detail`.
     pub(crate) message: String,
-    pub(crate) diagnostics: Option<crate::jobs::browse::Diagnostics>,
+    /// Full safe diagnostic written through the existing job-log event path.
+    /// When unset, `message` is used (non-upload failures).
+    pub(crate) log_detail: Option<String>,
+    pub(crate) failure_reason: Option<UploadFailureReason>,
+    /// Boxed so the `Result<(), JobFailure>` error variant stays cheap to copy
+    /// on the success path and below clippy's large-error threshold.
+    pub(crate) diagnostics: Option<Box<crate::jobs::browse::Diagnostics>>,
 }
 
 impl JobFailure {
@@ -1307,6 +1350,8 @@ impl JobFailure {
         Self {
             phase: JobPhase::Failed,
             message: message.into(),
+            log_detail: None,
+            failure_reason: None,
             diagnostics: None,
         }
     }
@@ -1315,6 +1360,8 @@ impl JobFailure {
         Self {
             phase: JobPhase::NeedsAttention,
             message: message.into(),
+            log_detail: None,
+            failure_reason: None,
             diagnostics: None,
         }
     }
@@ -1323,8 +1370,14 @@ impl JobFailure {
         Self {
             phase: JobPhase::Conflict,
             message: message.into(),
+            log_detail: None,
+            failure_reason: None,
             diagnostics: None,
         }
+    }
+
+    pub(crate) fn log_message(&self) -> &str {
+        self.log_detail.as_deref().unwrap_or(&self.message)
     }
 }
 
@@ -1476,6 +1529,7 @@ mod tests {
             finished_at_unix_millis: None,
             attempts: 1,
             message: String::new(),
+            failure_reason: None,
             request_id: None,
         };
         assert_eq!(job.fraction(), 1.0);

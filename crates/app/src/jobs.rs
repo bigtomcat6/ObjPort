@@ -52,7 +52,7 @@ pub use plan::{
 };
 pub use queue::{
     JobEvent, JobId, JobKind, JobPhase, JobQueue, JobQueueOptions, JobSnapshot, QueueSnapshot,
-    RemoteExistingDetails, RemoteExistingReview, UploadBatch, UploadEntry, UploadLifecycle,
-    UploadRejection, UploadSubmission,
+    RemoteExistingDetails, RemoteExistingReview, UploadBatch, UploadEntry, UploadFailureReason,
+    UploadLifecycle, UploadRejection, UploadSubmission,
 };
 pub use scope::{JobScope, ScopeStamp};

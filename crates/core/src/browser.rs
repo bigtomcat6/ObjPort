@@ -566,7 +566,9 @@ impl From<StorageError> for BrowseError {
                 BrowseErrorKind::Integrity
             }
             StorageError::Unsupported { .. } => BrowseErrorKind::Unsupported,
-            StorageError::Transient { .. } => BrowseErrorKind::Transient,
+            StorageError::Transient { .. } | StorageError::UploadPartTimeout { .. } => {
+                BrowseErrorKind::Transient
+            }
             StorageError::Conflict { .. } | StorageError::Permanent { .. } => {
                 BrowseErrorKind::Permanent
             }

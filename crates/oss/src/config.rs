@@ -2,9 +2,93 @@
 //! Explicit OSS endpoint, region and copy-prefix configuration.
 
 use std::fmt;
+use std::time::Duration;
 
 /// Provider name used in the durable ObjPort target scope.
 pub const PROVIDER: &str = "oss";
+
+/// Base allowance for one multipart `UploadPart` before any byte-dependent
+/// transfer budget is added. This covers connection setup and response time.
+pub const UPLOAD_PART_TIMEOUT_BASE: Duration = Duration::from_secs(60);
+
+/// Conservative transfer allowance: one second per 32 KiB of part data.
+///
+/// The default 8 MiB part therefore gets 256 seconds of transfer allowance and
+/// an exact 316-second deadline. This is deliberately conservative so a slow
+/// but progressing upload is not mistaken for a stalled one.
+pub const UPLOAD_PART_TIMEOUT_BYTES_PER_SECOND: u64 = 32 * 1024;
+
+/// Largest part size the ObjPort upload engine can plan (5 GiB). This is used
+/// only to size the dedicated UploadPart client's per-read timeout so it can
+/// never preempt the exact per-part deadline; it is not an upload policy.
+const MAX_UPLOAD_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+/// Exact elapsed-time budget for a single multipart `UploadPart` request.
+///
+/// The deadline is `base + ceil(size / bytes_per_second)`. The adapter derives
+/// it from the part's actual byte length; it never uses one fixed timeout for
+/// all parts. Tests may construct a smaller policy to exercise the same code
+/// path without waiting for production-sized transfers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UploadPartTimeoutPolicy {
+    base: Duration,
+    bytes_per_second: u64,
+}
+
+impl UploadPartTimeoutPolicy {
+    /// The production policy: 60 seconds plus one second per 32 KiB.
+    pub const DEFAULT: Self = Self {
+        base: UPLOAD_PART_TIMEOUT_BASE,
+        bytes_per_second: UPLOAD_PART_TIMEOUT_BYTES_PER_SECOND,
+    };
+
+    /// Build a policy. `bytes_per_second` must be positive; a zero rate cannot
+    /// produce a finite transfer allowance.
+    pub fn new(base: Duration, bytes_per_second: u64) -> Result<Self, OssConfigError> {
+        if bytes_per_second == 0 {
+            return Err(OssConfigError::new(
+                "the upload-part transfer allowance must be greater than zero",
+            ));
+        }
+        Ok(Self {
+            base,
+            bytes_per_second,
+        })
+    }
+
+    pub fn base(&self) -> Duration {
+        self.base
+    }
+
+    pub fn bytes_per_second(&self) -> u64 {
+        self.bytes_per_second
+    }
+
+    /// Exact elapsed deadline for one part of `size` bytes.
+    ///
+    /// The transfer allowance is rounded up to whole seconds so integer
+    /// deadlines stay exact and reproducible across platforms.
+    pub fn deadline_for(&self, size: u64) -> Duration {
+        self.base + Duration::from_secs(size.div_ceil(self.bytes_per_second))
+    }
+
+    /// Per-read timeout for the dedicated UploadPart SDK client.
+    ///
+    /// A single SDK client cannot take a per-request timeout, so it is built
+    /// with the largest deadline any allowed part can derive. The exact
+    /// per-part deadline is enforced by the adapter around each request. This
+    /// keeps the SDK's 60-second read default from firing first on a slow but
+    /// still-authorized part.
+    pub(crate) fn client_read_timeout(&self) -> Duration {
+        self.deadline_for(MAX_UPLOAD_PART_BYTES)
+    }
+}
+
+impl Default for UploadPartTimeoutPolicy {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
 
 /// Conservative same-key `CopyObject` bound for class-changing transitions.
 ///
@@ -218,6 +302,63 @@ mod tests {
         let loopback =
             OssConfig::new("bucket", "cn-hangzhou").with_endpoint("http://127.0.0.1:9000");
         assert_eq!(loopback.control_endpoint_host(), "http://127.0.0.1:9000");
+    }
+
+    #[test]
+    fn upload_part_deadline_is_size_based_and_rounded_up() {
+        let policy = UploadPartTimeoutPolicy::default();
+        assert_eq!(
+            policy.deadline_for(8 * 1024 * 1024),
+            Duration::from_secs(316),
+            "the default 8 MiB part gets 60 s + 256 s"
+        );
+        assert_eq!(
+            policy.deadline_for(0),
+            Duration::from_secs(60),
+            "an empty part gets only the base allowance"
+        );
+        assert_eq!(
+            policy.deadline_for(1),
+            Duration::from_secs(61),
+            "a non-empty transfer allowance is rounded up to a whole second"
+        );
+        assert_eq!(
+            policy.deadline_for(32 * 1024 + 1),
+            Duration::from_secs(62),
+            "one byte over a whole second rounds up"
+        );
+
+        let smaller = UploadPartTimeoutPolicy::new(Duration::from_millis(150), 100 * 1024).unwrap();
+        assert_eq!(
+            smaller.deadline_for(100 * 1024),
+            Duration::from_millis(1150)
+        );
+        assert_eq!(smaller.deadline_for(1), Duration::from_millis(1150));
+    }
+
+    #[test]
+    fn upload_part_policy_rejects_a_zero_transfer_rate() {
+        assert!(UploadPartTimeoutPolicy::new(Duration::from_secs(1), 0).is_err());
+    }
+
+    #[test]
+    fn upload_part_client_read_timeout_never_preempts_the_largest_part() {
+        // The dedicated client cannot take a per-request read timeout, so its
+        // per-read timeout must cover the largest deadline the policy can
+        // derive. Otherwise the SDK's default would fire before the adapter's
+        // exact elapsed deadline on a slow final chunk.
+        for policy in [
+            UploadPartTimeoutPolicy::default(),
+            UploadPartTimeoutPolicy::new(Duration::from_millis(150), 100 * 1024).unwrap(),
+        ] {
+            let max_part = 5 * 1024 * 1024 * 1024;
+            assert_eq!(
+                policy.client_read_timeout(),
+                policy.deadline_for(max_part),
+                "the read timeout must not be shorter than any allowed part deadline"
+            );
+            assert!(policy.client_read_timeout() > policy.base());
+        }
     }
 
     #[test]

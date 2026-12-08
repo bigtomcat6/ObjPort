@@ -205,6 +205,16 @@ fn reason_and_outcome_types_are_distinct() {
         message: "x".into(),
     };
     assert!(error.is_transient());
+    let timeout = StorageError::UploadPartTimeout {
+        number: 3,
+        size: 1024,
+        deadline: Duration::from_secs(30),
+        http_status: Some(504),
+        may_have_applied: true,
+    };
+    assert!(timeout.is_transient());
+    assert!(!timeout.is_conflict());
+    assert!(!timeout.is_missing_object());
     assert!(StorageError::MissingObject { key: "k".into() }.is_missing_object());
     assert!(StorageError::AlreadyExists { key: "k".into() }.is_conflict());
     assert_eq!(ChecksumAlgorithm::Crc64Xz.as_str(), "crc64-xz");

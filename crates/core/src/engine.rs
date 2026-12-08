@@ -409,6 +409,261 @@ pub enum Event {
     },
 }
 
+/// Consecutive clean sends in the current recovery window required before the
+/// engine-wide UploadPart cap is raised by one.
+const PART_RECOVERY_STREAK: u32 = 4;
+
+/// Engine-wide admission for `Storage::upload_part` sends.
+///
+/// The per-upload chunk still limits one file to `max_concurrent_parts` part
+/// futures. This gate is shared by every file and starts at the configured
+/// worst case (`max_concurrent_parts * max_concurrent_uploads`). The first
+/// timeout in a timeout epoch halves the cap (never below one); sends that were
+/// already admitted drain without cancellation and only new admissions see the
+/// lower cap. Four consecutive clean sends in the current recovery window
+/// raise the cap by one, up to the configured ceiling.
+///
+/// Timeout feedback and recovery evidence use separate counters. A successful
+/// cap increase starts a new recovery window so old successes cannot
+/// over-recover, but it does not start a new timeout epoch: a long send that
+/// was admitted before the increase must still be able to report congestion.
+/// A timeout halves only if its epoch is current; older timeouts are stale and
+/// cannot halve again, while successes from before any timeout or cap increase
+/// cannot count toward recovery.
+struct PartAdmission {
+    ceiling: usize,
+    state: std::sync::Mutex<PartAdmissionState>,
+    notify: tokio::sync::Notify,
+}
+
+struct PartAdmissionState {
+    cap: usize,
+    active: usize,
+    /// Advances only on a timeout; failures use it to decide whether they are
+    /// allowed to halve the cap.
+    timeout_epoch: u64,
+    /// Advances on a timeout and on a successful cap increase; successes use it
+    /// to decide whether they belong to the current recovery window.
+    success_generation: u64,
+    success_streak: u32,
+    exclusive_waiters: usize,
+    exclusive_owner: bool,
+}
+
+struct PartPermit {
+    admission: Arc<PartAdmission>,
+    timeout_epoch: u64,
+    success_generation: u64,
+    exclusive: bool,
+}
+
+impl PartPermit {
+    fn timeout_epoch(&self) -> u64 {
+        self.timeout_epoch
+    }
+
+    fn success_generation(&self) -> u64 {
+        self.success_generation
+    }
+}
+
+impl Drop for PartPermit {
+    fn drop(&mut self) {
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.exclusive {
+            state.exclusive_owner = false;
+        } else {
+            state.active = state.active.saturating_sub(1);
+        }
+        drop(state);
+        self.admission.notify.notify_waiters();
+    }
+}
+
+/// Decrements the exclusive-waiter count if the wait future is dropped before
+/// it is granted, so a cancelled final retry cannot leave ordinary admissions
+/// blocked forever.
+struct ExclusiveWaiter {
+    admission: Arc<PartAdmission>,
+    waiting: bool,
+}
+
+impl Drop for ExclusiveWaiter {
+    fn drop(&mut self) {
+        if !self.waiting {
+            return;
+        }
+        let mut state = self
+            .admission
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.exclusive_waiters = state.exclusive_waiters.saturating_sub(1);
+        drop(state);
+        self.admission.notify.notify_waiters();
+    }
+}
+
+impl PartAdmission {
+    fn new(ceiling: usize) -> Self {
+        let ceiling = ceiling.max(1);
+        Self {
+            ceiling,
+            state: std::sync::Mutex::new(PartAdmissionState {
+                cap: ceiling,
+                active: 0,
+                timeout_epoch: 0,
+                success_generation: 0,
+                success_streak: 0,
+                exclusive_waiters: 0,
+                exclusive_owner: false,
+            }),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn cap(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .cap
+    }
+
+    /// Wait for an ordinary send permit under the current cap. New ordinary
+    /// admissions are also blocked while an exclusive (final timeout retry)
+    /// waiter drains the active sends.
+    async fn acquire(self: &Arc<Self>) -> PartPermit {
+        loop {
+            let notified = self.notify.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if state.exclusive_waiters == 0
+                    && !state.exclusive_owner
+                    && state.active < state.cap
+                {
+                    state.active += 1;
+                    return PartPermit {
+                        admission: Arc::clone(self),
+                        timeout_epoch: state.timeout_epoch,
+                        success_generation: state.success_generation,
+                        exclusive: false,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Wait until every ordinary send has drained, then take the only
+    /// exclusive slot. Ordinary admissions stay blocked until the returned
+    /// permit is dropped. This gives the last retry of a timed-out part a send
+    /// shape that differs from the congested attempt that exhausted the cap.
+    async fn acquire_exclusive(self: &Arc<Self>) -> PartPermit {
+        {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.exclusive_waiters += 1;
+        }
+        let mut waiter = ExclusiveWaiter {
+            admission: Arc::clone(self),
+            waiting: true,
+        };
+        loop {
+            let notified = self.notify.notified();
+            let mut notified = std::pin::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !state.exclusive_owner && state.active == 0 {
+                    state.exclusive_waiters -= 1;
+                    state.exclusive_owner = true;
+                    waiter.waiting = false;
+                    return PartPermit {
+                        admission: Arc::clone(self),
+                        timeout_epoch: state.timeout_epoch,
+                        success_generation: state.success_generation,
+                        exclusive: true,
+                    };
+                }
+            }
+            notified.await;
+        }
+    }
+
+    /// Count a clean send whose provider receipt was durably recorded. Only
+    /// successes admitted in the current recovery window count; a success from
+    /// before a timeout or an earlier cap increase cannot over-recover.
+    fn record_success(&self, success_generation: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if success_generation != state.success_generation {
+            return;
+        }
+        state.success_streak = state.success_streak.saturating_add(1);
+        if state.success_streak < PART_RECOVERY_STREAK {
+            return;
+        }
+        state.success_streak = 0;
+        if state.cap >= self.ceiling {
+            return;
+        }
+        state.cap += 1;
+        // Start a new recovery window so in-flight successes admitted before
+        // this increase cannot count toward another increase. The timeout
+        // epoch intentionally does not advance: a long in-flight send must
+        // still be able to report congestion for the cap that admitted it.
+        state.success_generation += 1;
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    /// Record a failed send. Only the first timeout in the current timeout
+    /// epoch halves the cap; stale timeouts must not lower it again. A
+    /// timeout that was admitted before a successful cap increase still carries
+    /// the current timeout epoch, so it is not discarded as stale. Other
+    /// failures only break the recovery streak, and only within the recovery
+    /// window that admitted them.
+    fn record_failure(&self, timeout_epoch: u64, success_generation: u64, timed_out: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if timed_out {
+            if timeout_epoch != state.timeout_epoch {
+                return;
+            }
+            state.cap = (state.cap / 2).max(1);
+            state.timeout_epoch += 1;
+            state.success_generation += 1;
+            state.success_streak = 0;
+            drop(state);
+            self.notify.notify_waiters();
+            return;
+        }
+        if success_generation != state.success_generation {
+            return;
+        }
+        state.success_streak = 0;
+    }
+}
+
 /// The vendor-neutral upload engine. All methods are target-scoped through
 /// [`Storage::target`] and durable in the SQLite manifest.
 pub struct Engine {
@@ -419,6 +674,7 @@ pub struct Engine {
     paused: AtomicBool,
     key_locks: std::sync::Mutex<HashMap<ObjectKey, Arc<Mutex<()>>>>,
     upload_slots: tokio::sync::Semaphore,
+    part_admission: Arc<PartAdmission>,
 }
 
 impl Engine {
@@ -432,6 +688,11 @@ impl Engine {
         let manifest = Manifest::open(manifest_path)?;
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let upload_slots = tokio::sync::Semaphore::new(config.max_concurrent_uploads);
+        let part_admission = Arc::new(PartAdmission::new(
+            config
+                .max_concurrent_parts
+                .saturating_mul(config.max_concurrent_uploads),
+        ));
         Ok(Self {
             storage,
             manifest,
@@ -440,6 +701,7 @@ impl Engine {
             paused: AtomicBool::new(false),
             key_locks: std::sync::Mutex::new(HashMap::new()),
             upload_slots,
+            part_admission,
         })
     }
 
@@ -2284,8 +2546,17 @@ impl Engine {
         }
 
         let mut retry = 0_u32;
+        let mut timed_out_ever = false;
+        let mut exclusive_next = false;
         loop {
-            match self
+            let permit = if exclusive_next {
+                self.part_admission.acquire_exclusive().await
+            } else {
+                self.part_admission.acquire().await
+            };
+            let timeout_epoch = permit.timeout_epoch();
+            let success_generation = permit.success_generation();
+            let result = self
                 .storage
                 .upload_part(crate::storage::UploadPartRequest {
                     key: &record.key,
@@ -2293,16 +2564,28 @@ impl Engine {
                     number: part.number,
                     data: &data,
                 })
-                .await
-            {
+                .await;
+            match result {
                 Ok(uploaded) => {
                     if uploaded.number != part.number || uploaded.size != part.size {
+                        self.part_admission.record_failure(
+                            timeout_epoch,
+                            success_generation,
+                            false,
+                        );
+                        drop(permit);
                         return Err(Error::Integrity(format!(
                             "provider acknowledged part {} with unexpected identity",
                             part.number
                         )));
                     }
                     let Some(checksum) = uploaded.checksum else {
+                        self.part_admission.record_failure(
+                            timeout_epoch,
+                            success_generation,
+                            false,
+                        );
+                        drop(permit);
                         return Err(Error::Integrity(format!(
                             "provider returned no checksum for part {}",
                             part.number
@@ -2310,12 +2593,20 @@ impl Engine {
                     };
                     if checksum.algorithm() != ChecksumAlgorithm::Crc64Xz || checksum != actual_crc
                     {
+                        self.part_admission.record_failure(
+                            timeout_epoch,
+                            success_generation,
+                            false,
+                        );
+                        drop(permit);
                         return Err(Error::Integrity(format!(
                             "provider checksum for part {} does not match CRC64/XZ",
                             part.number
                         )));
                     }
-                    self.manifest.mark_part_uploaded(
+                    // Only a valid, durably recorded receipt counts as a clean
+                    // send; a timed-out attempt never reaches this branch.
+                    if let Err(error) = self.manifest.mark_part_uploaded(
                         &attempt.token,
                         &PartRecord {
                             number: part.number,
@@ -2326,7 +2617,17 @@ impl Engine {
                             opaque: uploaded.opaque,
                             status: PartStatus::Uploaded,
                         },
-                    )?;
+                    ) {
+                        self.part_admission.record_failure(
+                            timeout_epoch,
+                            success_generation,
+                            false,
+                        );
+                        drop(permit);
+                        return Err(error);
+                    }
+                    self.part_admission.record_success(success_generation);
+                    drop(permit);
                     self.emit(Event::PartUploaded {
                         key: record.key.clone(),
                         number: part.number,
@@ -2335,7 +2636,32 @@ impl Engine {
                     });
                     return Ok(());
                 }
-                Err(error) if error.is_transient() && retry < self.config.max_retries => {
+                Err(error) => {
+                    let timed_out = matches!(&error, StorageError::UploadPartTimeout { .. });
+                    // Any timeout seen for this planned part reserves the last
+                    // allowed retry for exclusive admission, even if later
+                    // attempts fail with other transient errors.
+                    timed_out_ever |= timed_out;
+                    // Record the outcome before releasing the permit so the
+                    // next admission is ordered after this state change.
+                    self.part_admission.record_failure(
+                        timeout_epoch,
+                        success_generation,
+                        timed_out,
+                    );
+                    // Never hold admission across backoff. The permit is
+                    // released here, before the sleep below.
+                    drop(permit);
+                    if !error.is_transient() || retry >= self.config.max_retries {
+                        // A timed-out part is transient (and may have applied);
+                        // the durable row stays Uploading so the same attempt,
+                        // part content and upload id remain resumable.
+                        return Err(Error::Storage(error));
+                    }
+                    // The last allowed retry of a part that has ever timed out
+                    // runs after all ordinary sends drain, so a finite retry
+                    // budget is not spent repeating the exact congested shape.
+                    exclusive_next = timed_out_ever && retry + 1 >= self.config.max_retries;
                     let delay = retry_delay(
                         self.config.retry_base_delay,
                         self.config.retry_max_delay,
@@ -2354,7 +2680,6 @@ impl Engine {
                     }
                     retry += 1;
                 }
-                Err(error) => return Err(Error::Storage(error)),
             }
         }
     }

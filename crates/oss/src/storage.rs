@@ -15,8 +15,12 @@ use oss_native_sdk::{
     HeadObjectResponse, ObjectAcl, ServerSideEncryption, VersioningStatus,
 };
 
-use crate::config::{OssConfig, OssConfigError, COPY_TRANSITION_MAX_BYTES, PROVIDER};
-use crate::error::{map_error, map_head_error, map_initiate_error, map_manual_acl_error};
+use crate::config::{
+    OssConfig, OssConfigError, UploadPartTimeoutPolicy, COPY_TRANSITION_MAX_BYTES, PROVIDER,
+};
+use crate::error::{
+    map_error, map_head_error, map_initiate_error, map_manual_acl_error, upload_part_http_timeout,
+};
 use crate::mapping::{
     attempt_token_from_head_metadata, copy_encryption, copy_encryption_preserved, crc64_checksum,
     manual_copy_encryption_preserved, object_identity, portable_metadata_headers,
@@ -28,6 +32,12 @@ pub struct OssStorage {
     target: Target,
     bucket: String,
     client: Client,
+    /// Dedicated client for `UploadPart`. Its per-read timeout is raised above
+    /// every exact per-part deadline so the SDK default cannot preempt the
+    /// adapter's elapsed deadline. Every other request keeps `client`.
+    upload_part_client: Client,
+    /// Exact size-based `UploadPart` deadline policy.
+    upload_part_timeouts: UploadPartTimeoutPolicy,
     /// Separate non-accelerated client for bucket-level versioning state.
     control_client: Client,
 }
@@ -48,9 +58,25 @@ impl std::fmt::Debug for OssStorage {
 }
 
 impl OssStorage {
-    /// Build the adapter and SDK clients. Client construction performs no I/O;
-    /// invalid endpoint, region or credential configuration fails here.
+    /// Build the adapter and SDK clients with the production upload-part
+    /// deadline policy. Client construction performs no I/O; invalid endpoint,
+    /// region or credential configuration fails here.
     pub fn new(config: OssConfig, credentials: Credentials) -> Result<Self, OssConfigError> {
+        Self::with_upload_part_timeout_policy(
+            config,
+            credentials,
+            UploadPartTimeoutPolicy::default(),
+        )
+    }
+
+    /// Build the adapter with an explicit upload-part deadline policy. Tests
+    /// use a smaller policy to exercise the same exact elapsed deadline without
+    /// waiting for production-sized transfers.
+    pub fn with_upload_part_timeout_policy(
+        config: OssConfig,
+        credentials: Credentials,
+        upload_part_timeouts: UploadPartTimeoutPolicy,
+    ) -> Result<Self, OssConfigError> {
         config.validate()?;
         let target =
             Target::new(PROVIDER, config.bucket(), config.region()).map_err(OssConfigError::new)?;
@@ -61,6 +87,21 @@ impl OssStorage {
             .build()
             .map_err(|error| {
                 OssConfigError::new(format!("could not build the OSS client: {error}"))
+            })?;
+        let upload_part_client = Client::builder()
+            .endpoint(config.endpoint_host())
+            .region(config.region())
+            .credentials(credentials.clone())
+            // The exact per-part deadline is enforced by the adapter around
+            // each request. Raising the SDK's per-read timeout to the largest
+            // derivable part deadline keeps its 60-second default from firing
+            // first on a slow but authorized transfer.
+            .read_timeout(upload_part_timeouts.client_read_timeout())
+            .build()
+            .map_err(|error| {
+                OssConfigError::new(format!(
+                    "could not build the OSS upload-part client: {error}"
+                ))
             })?;
         let control_client = Client::builder()
             .endpoint(config.control_endpoint_host())
@@ -75,8 +116,15 @@ impl OssStorage {
             target,
             bucket: config.bucket().to_owned(),
             client,
+            upload_part_client,
+            upload_part_timeouts,
             control_client,
         })
+    }
+
+    /// Exact elapsed deadline used for a part of `size` bytes.
+    pub fn upload_part_deadline(&self, size: u64) -> std::time::Duration {
+        self.upload_part_timeouts.deadline_for(size)
     }
 
     pub fn bucket(&self) -> &str {
@@ -450,8 +498,10 @@ impl Storage for OssStorage {
         &self,
         request: UploadPartRequest<'_>,
     ) -> Result<UploadedPart, StorageError> {
-        let response = self
-            .client
+        let size = request.data.len() as u64;
+        let deadline = self.upload_part_timeouts.deadline_for(size);
+        let send = self
+            .upload_part_client
             .upload_part(
                 &self.bucket,
                 request.key.as_str(),
@@ -459,9 +509,32 @@ impl Storage for OssStorage {
                 request.number,
                 request.data.to_vec(),
             )
-            .send()
-            .await
-            .map_err(|error| map_error(Some(request.key), Some(request.upload_id), error))?;
+            .send();
+        // The SDK exposes only a per-client timeout, not a per-request one.
+        // Enforce the exact size-based elapsed deadline around this request.
+        let response = match tokio::time::timeout(deadline, send).await {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                if let Some(timeout_error) =
+                    upload_part_http_timeout(request.number, size, deadline, &error)
+                {
+                    return Err(timeout_error);
+                }
+                return Err(map_error(Some(request.key), Some(request.upload_id), error));
+            }
+            // Locally expired. Dropping the SDK future may leave a partially
+            // or fully written part on the server; no HTTP status was
+            // observed, so the outcome is conservative and ambiguous.
+            Err(_) => {
+                return Err(StorageError::UploadPartTimeout {
+                    number: request.number,
+                    size,
+                    deadline,
+                    http_status: None,
+                    may_have_applied: true,
+                })
+            }
+        };
         if response.part_number != request.number {
             return Err(StorageError::Integrity {
                 message: format!(
@@ -476,7 +549,6 @@ impl Storage for OssStorage {
         let etag = response.etag.ok_or_else(|| StorageError::Integrity {
             message: format!("UploadPart {} returned no ETag", request.number),
         })?;
-        let size = request.data.len() as u64;
 
         Ok(UploadedPart {
             number: request.number,

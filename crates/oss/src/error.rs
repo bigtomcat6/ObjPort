@@ -9,9 +9,38 @@
 //! applied a mutation is reported as transient/ambiguous so a caller can
 //! reconcile instead of treating it as success.
 
+use std::time::Duration;
+
 use objport_core::browser::{BrowseError, BrowseErrorKind};
 use objport_core::{ObjectKey, StorageError};
 use oss_native_sdk::{Error as SdkError, InvalidInput, OutcomeUnknown, ServiceError};
+
+/// Classify an SDK service-level timeout for `UploadPart`.
+///
+/// The SDK's `is_timeout` only recognizes an HTTP 408/504 response; a
+/// transport deadline is reported separately as an unknown transport outcome
+/// and is handled by the adapter's exact elapsed wrapper instead. Preserve the
+/// real HTTP status and the SDK's conservative applied/not-applied assessment.
+/// No provider or proxy text is carried into the typed error.
+pub(crate) fn upload_part_http_timeout(
+    number: u32,
+    size: u64,
+    deadline: Duration,
+    error: &SdkError,
+) -> Option<StorageError> {
+    let SdkError::Service(service) = error else {
+        return None;
+    };
+    service
+        .is_timeout()
+        .then_some(StorageError::UploadPartTimeout {
+            number,
+            size,
+            deadline,
+            http_status: Some(service.http_status),
+            may_have_applied: service.may_have_applied,
+        })
+}
 
 /// Map an SDK error for an object-keyed operation.
 ///
@@ -522,6 +551,83 @@ mod tests {
         }));
         let mapped = map_error(Some(&object_key()), Some("upload-1"), error);
         assert!(mapped.is_transient());
+    }
+
+    #[test]
+    fn upload_part_http_timeout_preserves_status_and_ambiguity() {
+        let deadline = Duration::from_secs(316);
+        for (status, may_have_applied) in [(408, true), (504, false)] {
+            let mut error = match service(status, None) {
+                SdkError::Service(service) => *service,
+                _ => unreachable!(),
+            };
+            error.may_have_applied = may_have_applied;
+            let mapped = upload_part_http_timeout(
+                3,
+                8 * 1024 * 1024,
+                deadline,
+                &SdkError::Service(Box::new(error)),
+            )
+            .expect("HTTP 408/504 must be a typed upload-part timeout");
+            assert!(matches!(
+                mapped,
+                StorageError::UploadPartTimeout {
+                    number: 3,
+                    size: 8_388_608,
+                    deadline: mapped_deadline,
+                    http_status: Some(mapped_status),
+                    may_have_applied: mapped_may_have_applied,
+                } if mapped_deadline == deadline
+                    && mapped_status == status
+                    && mapped_may_have_applied == may_have_applied
+            ));
+        }
+    }
+
+    #[test]
+    fn upload_part_only_http_timeouts_are_typed() {
+        let deadline = Duration::from_secs(5);
+        for status in [500, 503, 429, 200, 404] {
+            assert!(
+                upload_part_http_timeout(1, 10, deadline, &service(status, None)).is_none(),
+                "HTTP {status} is not an SDK service timeout"
+            );
+        }
+    }
+
+    #[test]
+    fn upload_part_http_timeout_does_not_echo_service_text() {
+        let mut error = match service(408, Some("RequestTimeout")) {
+            SdkError::Service(service) => *service,
+            _ => unreachable!(),
+        };
+        error.message = Some(
+            "reflected https://proxy.example/callback?Signature=synthetic-signature Cookie: session"
+                .into(),
+        );
+        error.request_id = Some("synthetic-request-id".into());
+        error.host_id = Some("synthetic-host".into());
+        error.ec = Some("synthetic-ec".into());
+        let mapped = upload_part_http_timeout(
+            7,
+            1024,
+            Duration::from_secs(2),
+            &SdkError::Service(Box::new(error)),
+        )
+        .unwrap();
+        let text = mapped.to_string();
+        assert!(text.contains("http status Some(408)"));
+        for secret in [
+            "proxy.example",
+            "Signature",
+            "Cookie",
+            "session",
+            "synthetic-request-id",
+            "synthetic-host",
+            "synthetic-ec",
+        ] {
+            assert!(!text.contains(secret), "message leaked {secret}: {text}");
+        }
     }
 
     #[test]
